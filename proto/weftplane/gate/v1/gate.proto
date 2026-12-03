@@ -1,0 +1,47 @@
+// Weftplane Gate advisory evaluation service (design-gate §3.3, §6.2).
+//
+// This is the ConnectRPC surface of Gate: contract-identical to the JSON
+// POST /v1/eval API — protojson's default camelCase field names match the
+// JSON contract field-for-field, and `object` is a google.protobuf.Value
+// so the raw-JSON object passes through unchanged. deploy-admission is
+// NOT served here: it stays webhook-only (§3.3 eval-point binding).
+syntax = "proto3";
+
+package weftplane.gate.v1;
+
+import "google/protobuf/struct.proto";
+
+option go_package = "github.com/weftplane/weftplane-gate/internal/gatev1;gatev1";
+
+service GateService {
+  // Evaluate one advisory eval point (publish|promotion|deploy-precheck|
+  // fleet-preflight) with Gate's own verification re-run (§5.8).
+  rpc Eval(EvalRequest) returns (EvalResponse);
+}
+
+message EvalRequest {
+  string eval_point = 1;
+  string request_id = 2;
+  // username is advisory context; the authenticated forwarded context
+  // (D-core-20 actor header) overrides it server-side.
+  string username = 3;
+  string kind = 4;
+  string namespace = 5;
+  string name = 6;
+  string workspace = 7;
+  string spec_digest = 8;
+  string repo = 9;
+  string digest = 10;
+  google.protobuf.Value object = 11;
+  string operation = 12;
+}
+
+message EvalResponse {
+  string decision = 1;
+  string decision_id = 2;
+  repeated string rule_ids = 3;
+  string would_decision = 4;
+  repeated string would_rule_ids = 5;
+  string policy_set_hash = 6;
+  string message = 7;
+}

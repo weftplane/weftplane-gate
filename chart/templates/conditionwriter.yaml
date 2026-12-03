@@ -1,0 +1,81 @@
+{{- if or .Values.conditionWriter.enabled .Values.namespaceClass.enabled }}
+{{- /* Service account shared by the in-cluster writers: the §6.4
+condition writer and (OQ-studio-10) the namespace-class reader. Created
+when either is enabled; each feature's RBAC is guarded separately. */}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "weftplane-gate.fullname" . }}
+  labels:
+    {{- include "weftplane-gate.labels" . | nindent 4 }}
+{{- end }}
+{{- if .Values.conditionWriter.enabled }}
+{{- /* The §6.4 condition writer's RBAC: a ClusterRole scoped to the three
+matched kinds (read-only GET on the main resources for the RMW splice,
+writes on the status subresources only), bound per-namespace — the writer
+operates on whatever namespace the evaluation's subject names, so the
+RoleBindings are the configuration surface (a park outside them is a
+logged missed stamp, not a crash). */}}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "weftplane-gate.fullname" . }}-condition-writer
+  labels:
+    {{- include "weftplane-gate.labels" . | nindent 4 }}
+rules:
+  # SHA-4: writes land on the status subresources only (PUT is the
+  # update verb; patch rides along). The main resources are read-only
+  # GET — the RMW splice reads the live CR before its status PUT.
+  - apiGroups: ["agents.weftplane.io"]
+    resources:
+      - agentreleases/status
+      - agentdefinitions/status
+      - mcpartifacts/status
+    verbs: ["get", "update", "patch"]
+  - apiGroups: ["agents.weftplane.io"]
+    resources: [agentreleases, agentdefinitions, mcpartifacts]
+    verbs: ["get"]
+{{- if .Values.conditionWriter.clusterScoped }}
+{{- /* clusterScoped binds the writer's ClusterRole cluster-wide: subjects
+in namespaces no static `namespaces` list can name (operator-materialized
+wp-sbx-* are created per run) otherwise stamp into a logged missed-stamp
+window forever. The role itself is unchanged — GET on the main resources
+and writes on the status subresources only — so the blast radius is the
+binding's reach, not new verbs. */}}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "weftplane-gate.fullname" . }}-condition-writer
+  labels:
+    {{- include "weftplane-gate.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "weftplane-gate.fullname" . }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "weftplane-gate.fullname" . }}-condition-writer
+{{- else }}
+{{- range .Values.conditionWriter.namespaces }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "weftplane-gate.fullname" $ }}-condition-writer
+  namespace: {{ . }}
+  labels:
+    {{- include "weftplane-gate.labels" $ | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "weftplane-gate.fullname" $ }}
+    namespace: {{ $.Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "weftplane-gate.fullname" $ }}-condition-writer
+{{- end }}
+{{- end }}
+{{- end }}

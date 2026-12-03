@@ -1,0 +1,177 @@
+replicaCount: 1
+
+image:
+  repository: ghcr.io/weftplane/weftplane-gate
+  tag: "" # defaults to v-prefixed .Chart.AppVersion
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+# Ports per docs/design-gate.md §7.2: 8081 = ops (/healthz /readyz),
+# 9443 = admission webhook + eval API + decision/audit reads (TLS).
+opsPort: 8081
+admissionPort: 9443
+
+service:
+  type: ClusterIP
+  opsPort: 8081
+  admissionPort: 9443
+
+# TLS terminating on 9443: cert/key from a pre-provisioned secret
+# (cert-manager or operator-managed; the VWC caBundle must pin the same CA).
+# Leave empty to serve 9443 plaintext (local development only — the process
+# logs a warning). clientCAKey names a CA-bundle key in the same secret;
+# when set the listener verifies client certificates (mTLS) — Core and the
+# CLI present their keypairs, kube-apiserver may connect cert-less.
+#
+# REQUIRED FOR THE IDENTITY-BEARING SURFACES (G-3): without a client CA the
+# gate REFUSES to serve eval, audit reads, and approvals on 9443 — only the
+# cert-less webhook (+ /healthz) answers, loudly logged at boot. A deploy
+# that needs those surfaces must set secretName AND clientCAKey (the CA
+# bundle rides in the same secret).
+tls:
+  secretName: ""
+  clientCAKey: ""
+
+# RuntimePolicy distribution: comma-separated caller identities
+# allowed to Get compiled documents over mTLS. Entries are byte-exact —
+# the principal format the gate extracts (URI SAN if present, else CN) —
+# no trimming or case-folding. Mounts only with tls.clientCAKey set.
+policyClients: "sa/gateway"
+
+# Gate's own k8s service-account identity for the self-write
+gateServiceAccount: system:serviceaccount:weftplane-system:weftplane-gate
+
+# Policy packs (JSON, [{"name","mode","rules":[...]}]). Absent: the
+# baseline invariants + default-deny enforce.
+policyPacksFile: ""
+
+# Trust material (PEM files, secret volumes) and the OCI backend for
+# Gate-local verification (§5.8). All optional; without them signature
+# rules deny unevaluated (fail-closed).
+roots:
+  keyringFile: "" # e.g. /etc/weftplane-gate/roots/keyring.pem
+  rekorFile: ""
+  fulcioFile: ""
+  identityAllowlist: ""
+  ociBackend: ""
+  # Secret providing the OCI backend basic-auth credentials (keys:
+  # username, password) for the §5.8.1 pulls. Optional for backends that
+  # allow anonymous reads.
+  ociCredentialsSecret: ""
+  existingSecret: "" # secret providing keyring.pem/rekor.pem/fulcio.pem
+
+# Registry C2 (§5.7): the records source for publish-state-at-admission.
+# Unset: every admission denies fail-closed on the record input
+# — set it to the in-cluster registry service URL.
+registry:
+  url: ""
+
+# Core internal API (design-core §3.3): identity mapping + quota snapshot
+# over mTLS ConnectRPC on Core's :9443. Unset: those inputs deny
+# fail-closed — set it to Core's in-cluster internal URL.
+core:
+  url: ""
+  # The sa/gate client keypair — CN=sa/gate, signed by Core's client CA
+  # (Core's chart pins its tls.clientIdentity to that subject) — and the
+  # CA bundle that verifies Core's server certificate. Key names mirror
+  # Core's chart (certKey/keyKey/clientCAKey).
+  tls:
+    # Secret carrying the sa/gate client keypair.
+    existingSecret: ""
+    certKey: tls.crt
+    keyKey: tls.key
+    # Secret carrying Core's client-CA bundle (the material Core's chart
+    # mounts under its own tls.clientCAKey).
+    clientCASecret: ""
+    clientCAKey: ca.crt
+
+# Durable stores (§4.1): the decision chain + approvals + outbox live in
+# Postgres when GATE_POSTGRES_URL is set; ABSENT keeps the in-memory
+# stores. A configured-but-unreachable backend fails gate startup —
+# the re-roll must bring Postgres up first (drain-then-roll ordering).
+# The DSN carries the gate role's credentials and is ONLY accepted from a
+# secret (G-4) — a plaintext DSN value is never rendered into the manifest.
+postgres:
+  # Secret carrying the credential-bearing DSN; key defaults to url.
+  existingSecret: ""
+  secretKey: url
+
+# §7.5 default-deny NetworkPolicy for the gate pod (G-2): 9443 ingress is
+# limited to kube-apiserver (the cert-less webhook) plus the mTLS peers —
+# the release namespace by default (Core/Gateway/Console call the eval,
+# approval, and policy surfaces) and allowedPeerNamespaces — and 8081 to
+# the kubelet probes. Egress: 443/9443/5432 (registry, Core, Postgres)
+# and cluster DNS. registryPodPorts are the registry's POD ports —
+# policies match POST-DNAT, so a ClusterIP svc call surfaces the backing
+# pod's port, not 443 — and it is a LIST because the registry serves two
+# legs on different pod ports: the C2 records service (dev: registry:8080)
+# and the OCI digest-pull backend (dev: weftplane-oci, pod 5000). A
+# missing port makes Record() fail-closed-deny = total admission outage.
+# apiserverPodPorts is the same story for the default/kubernetes service:
+# its endpoint is the host-network kube-apiserver, so a pod's GET to the
+# ClusterIP surfaces nodeIP:6443 after DNAT — 443 alone never matches and
+# the namespace-class source and condition writer blackhole (observed live:
+# context deadline exceeded at the inputBudget while the same path served
+# bare probe pods; adding 6443 flipped it both directions). A missing port
+# silently degrades in.Sandbox to fail-closed non-sandbox — the sandbox
+# compile trigger never fires.
+# apiserverIngressCIDR/allowEgressCIDR default wide — pin per cluster.
+networkPolicy:
+  enabled: true
+  apiserverIngressCIDR: 0.0.0.0/0
+  allowReleaseNamespace: true
+  allowedPeerNamespaces: []
+  registryPodPorts: [5000, 8080]
+  apiserverPodPorts: [6443]
+  allowEgressCIDR: 0.0.0.0/0
+
+# §6.4 condition writer: stamps PolicyCompliant on the
+# operator CRs post-admission. ON by default — writer-off plus a
+# require-approval verdict parks forever (fail-closed by design).
+# enabled creates the service account + ClusterRole and mounts
+# the SA token (automount); namespaces
+# lists where the per-namespace RoleBindings grant the status-subresource
+# writes — a park outside them is a logged missed stamp, never a crash.
+conditionWriter:
+  enabled: true
+  namespaces: []
+  # clusterScoped swaps the per-namespace RoleBindings for one
+  # ClusterRoleBinding: subjects in namespaces no static list can name
+  # (operator-materialized wp-sbx-*, created per run) otherwise stamp into
+  # a logged missed-stamp window forever. The role's verbs are unchanged.
+  clusterScoped: false
+
+# OQ-studio-10 namespace-class source: in-cluster reads of the live
+# Namespace object so admissions landing in namespaces labeled
+# weftplane.io/sandbox=true evaluate under a sandbox context — baseline
+# rules enforced, approval workflows skipped (the workload is ephemeral
+# and non-production). enabled grants read-only `get` on namespaces and
+# mounts the SA token (automount). OFF (default) leaves the class
+# unresolved everywhere: approval requirements stay enforced.
+namespaceClass:
+  enabled: false
+
+# RC-10 (option a, cluster-state-derived): the run-lease policy key
+# ("run:<runId>", judge form "run:<runId>/grader:<gid>") resolves through
+# the run's write-once SandboxRun CR — read-only `get`, namespaced to the
+# sandbox system namespace where core composes them. The Role lands IN
+# weftplane-system (the CRs' namespace); the RoleBinding subject crosses
+# back to the gate SA in the release namespace. ON by default — without
+# it every sandbox infer denies policy-unavailable. The resolver itself
+# additionally requires in-cluster pod credentials.
+sandboxRuns:
+  enabled: true
+
+# Resources per docs/design-gate.md §9 (requests 250m/256Mi, limits 1/512Mi).
+resources:
+  requests:
+    cpu: 250m
+    memory: 256Mi
+  limits:
+    cpu: "1"
+    memory: 512Mi
+
+probes:
+  livenessPath: /healthz
+  readinessPath: /readyz

@@ -1,0 +1,31 @@
+{{- if .Values.namespaceClass.enabled }}
+{{- /* OQ-studio-10: read-only `get` on the cluster-scoped Namespace
+objects — the sandbox class is the operator's weftplane.io/sandbox label,
+resolved by the admission path. Cluster-scoped resources need a
+ClusterRoleBinding (a namespaced RoleBinding grants nothing here). */}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "weftplane-gate.fullname" . }}-namespace-class
+  labels:
+    {{- include "weftplane-gate.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [namespaces]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "weftplane-gate.fullname" . }}-namespace-class
+  labels:
+    {{- include "weftplane-gate.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "weftplane-gate.fullname" . }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "weftplane-gate.fullname" . }}-namespace-class
+{{- end }}

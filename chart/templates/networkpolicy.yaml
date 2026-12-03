@@ -1,0 +1,85 @@
+{{- /* §7.5 default-deny for the gate pod (G-2): 9443 ingress from the
+kube-apiserver (the cert-less webhook) plus the mTLS peers — the release
+namespace (Core/Gateway/Console eval, approval, policy-distribution calls)
+and any extra namespaces named in values — and ops-port ingress for the
+kubelet probes. Egress covers the registry/Core/Postgres backends and
+cluster DNS. CIDRs are values — pin them per cluster in production. */}}
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "weftplane-gate.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "weftplane-gate.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "weftplane-gate.selectorLabels" . | nindent 6 }}
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: {{ .Values.networkPolicy.apiserverIngressCIDR }}
+        {{- if .Values.networkPolicy.allowReleaseNamespace }}
+        {{- /* Core/Gateway/Console deploy alongside and call the mTLS
+        surfaces over 9443; disable when peers live elsewhere and name
+        them in allowedPeerNamespaces instead. */}}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+        {{- end }}
+        {{- range .Values.networkPolicy.allowedPeerNamespaces }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ . }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.admissionPort }}
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.opsPort }}
+  egress:
+    - to:
+        - ipBlock:
+            cidr: {{ .Values.networkPolicy.allowEgressCIDR }}
+      ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 9443
+        - protocol: TCP
+          port: 5432
+        {{- /* Policies match POST-DNAT: a ClusterIP svc call surfaces the
+        backing pod's port, not 443 — the registry is reachable on MORE
+        than one pod port (the C2 records service and the OCI backend are
+        separate legs), so this is a list. See values.yaml
+        registryPodPorts. */}}
+        {{- range .Values.networkPolicy.registryPodPorts }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+        {{- /* The default/kubernetes endpoint is the host-network
+        kube-apiserver: a pod's ClusterIP GET surfaces nodeIP:6443 after
+        DNAT, so 443 alone never matches (same POST-DNAT shape as the
+        registry legs). Without it the namespace-class source and the
+        condition writer time out and the sandbox compile trigger never
+        fires. */}}
+        {{- range .Values.networkPolicy.apiserverPodPorts }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+{{- end }}

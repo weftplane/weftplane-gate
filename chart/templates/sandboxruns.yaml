@@ -1,0 +1,35 @@
+{{- if .Values.sandboxRuns.enabled }}
+{{- /* RC-10 (option a): read-only `get` on SandboxRun CRs, namespaced
+to the sandbox system namespace where core composes them (the CRs are
+write-once; the gate only reads spec.definitionDigest to serve the run's
+compiled sandbox document). The Role must live IN weftplane-system — a
+Role in the release namespace grants nothing there — so the RoleBinding
+subject crosses back to the gate SA in .Release.Namespace. */}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "weftplane-gate.fullname" . }}-sandboxruns
+  namespace: weftplane-system
+  labels:
+    {{- include "weftplane-gate.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [agents.weftplane.io]
+    resources: [sandboxruns]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "weftplane-gate.fullname" . }}-sandboxruns
+  namespace: weftplane-system
+  labels:
+    {{- include "weftplane-gate.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "weftplane-gate.fullname" . }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "weftplane-gate.fullname" . }}-sandboxruns
+{{- end }}

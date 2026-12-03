@@ -1,0 +1,45 @@
+// Weftplane Gate runtime-policy distribution service (design-gate §5.9,
+// D-gw-07): the compiled per-release wfpolicy/v1 document served to the
+// Gateway over the internal mTLS surface (design-gateway §5.9:
+// sa/gateway → sa/gate on 9443).
+//
+// The document is co-owned JSON consumed whole or not at all: the typed
+// shape lives in the Gateway's internal/policy.Document and Gate serves
+// the exact bytes it compiled, never interpreting them.
+syntax = "proto3";
+
+package weftplane.gate.v1;
+
+option go_package = "github.com/weftplane/weftplane-gate/internal/gatev1;gatev1";
+
+service RuntimePolicyService {
+  // Get returns the compiled wfpolicy/v1 document for one release digest.
+  // Authn is handler-level on the shared 9443 mux: a verified client cert
+  // whose principal is allowlisted (sa/gateway) — every other caller is
+  // CodePermissionDenied, fail-closed. Unknown digests are CodeNotFound:
+  // the Gateway negative-caches the miss and denies policy-unavailable
+  // (D-gw-07) — never a best-effort allow (S2.9).
+  rpc Get(RuntimePolicyGetRequest) returns (RuntimePolicyGetResponse);
+}
+
+message RuntimePolicyGetRequest {
+  // release_digest is the CR-observed ARTIFACT PIN: spec.artifact.digest
+  // (AgentRelease) / spec.source.image.digest (MCPArtifact) /
+  // spec.instructions.artifactRef.digest (AgentDefinition) / spec.digest —
+  // the specDigest() probe identity (internal/admission/http.go). It is
+  // NOT audit.ObjectSpecDigest: that is the approval-binding projection, a
+  // different digest that must never be conflated with the artifact pin.
+  string release_digest = 1;
+}
+
+message RuntimePolicyGetResponse {
+  // schema is the wfpolicy/v1 version of the document bytes, pinned so the
+  // consumer can bind before parsing.
+  string schema = 1;
+  // document is the exact compiled wfpolicy/v1 JSON (the Gateway's
+  // internal/policy.Document shape): schema, releaseRef, releaseDigest,
+  // routing, constraints, budget, telemetry, mcpEgress, a2a,
+  // leaseAudiences, policySetHash, decisionId. Additive-only evolution is
+  // a document-schema concern (§5.9), never a wire concern.
+  bytes document = 2;
+}

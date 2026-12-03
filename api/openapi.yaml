@@ -1,0 +1,177 @@
+openapi: 3.1.0
+info:
+  title: Weftplane Gate API
+  version: 0.1.0
+  description: |
+    Weftplane Gate surface (docs/design-gate.md §5.1, §6.2, §7.2). Gate
+    deliberately exposes no public REST API: the C5 enforcement surface is
+    the admission webhook consumed by kube-apiserver; the eval API is
+    advisory and consumed by Core; the decision/audit reads serve Core and
+    the Console. All non-ops endpoints terminate on 9443 (TLS; client mTLS
+    with the Core wiring). The ConnectRPC transport of the same
+    contracts lands with the Core wiring — the JSON shapes are the C5
+    contract either way.
+servers:
+  - url: http://localhost:8081
+    description: Local ops surface.
+paths:
+  /healthz:
+    get:
+      summary: Liveness probe
+      operationId: getHealthz
+      responses:
+        "200":
+          description: Service is alive.
+          content:
+            text/plain:
+              schema:
+                type: string
+                const: ok
+  /readyz:
+    get:
+      summary: Readiness probe
+      operationId: getReadyz
+      responses:
+        "200":
+          description: Service is ready.
+          content:
+            text/plain:
+              schema:
+                type: string
+                const: ok
+  /admission:
+    post:
+      summary: Admission webhook (kube-apiserver only; deploy-admission, binding)
+      operationId: postAdmission
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdmissionReview"
+      responses:
+        "200":
+          description: AdmissionReview response; denies carry status.code 422
+            with the failing/unevaluated rule IDs in the message (§5.1).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdmissionReview"
+  /v1/eval:
+    post:
+      summary: Advisory eval API (Core; publish/promotion/deploy-precheck/fleet-preflight)
+      operationId: postEval
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EvalRequest"
+      responses:
+        "200":
+          description: "{decision, decisionId, ruleIds} (§6.2) with audit-mode
+            would_decision detail."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EvalResponse"
+        "400":
+          description: Unknown evalPoint or undecodable request.
+  /v1/audit/tail:
+    get:
+      summary: Last n decision records (§5.5 projections)
+      operationId: getAuditTail
+      parameters:
+        - name: n
+          in: query
+          schema: { type: integer, minimum: 0, default: 20 }
+      responses:
+        "200":
+          description: Decisions, oldest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  decisions:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Decision"
+  /v1/audit/verify:
+    get:
+      summary: Verify the §4.2 decision hash chain
+      operationId: getAuditVerify
+      responses:
+        "200":
+          description: Chain validity, head hash, and length.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  valid: { type: boolean }
+                  head: { type: string }
+                  length: { type: integer }
+                  errors: { type: array, items: { type: string } }
+components:
+  schemas:
+    AdmissionReview:
+      type: object
+      description: k8s admission.k8s.io/v1 envelope (request or response).
+    EvalRequest:
+      type: object
+      required: [evalPoint]
+      properties:
+        evalPoint:
+          type: string
+          enum: [publish, promotion, deploy-precheck, fleet-preflight]
+        requestId: { type: string }
+        username: { type: string }
+        kind: { type: string }
+        namespace: { type: string }
+        name: { type: string }
+        workspace: { type: string }
+        specDigest: { type: string }
+        repo: { type: string }
+        digest: { type: string }
+        object: { type: object }
+    EvalResponse:
+      type: object
+      properties:
+        decision: { type: string, enum: [allow, deny, require-approval] }
+        decisionId: { type: string }
+        ruleIds: { type: array, items: { type: string } }
+        wouldDecision: { type: string }
+        wouldRuleIds: { type: array, items: { type: string } }
+        unevaluated:
+          type: array
+          items:
+            type: object
+            properties:
+              ruleId: { type: string }
+              cause: { type: string }
+              severity: { type: string }
+        policySetHash: { type: string }
+        message: { type: string }
+    Decision:
+      type: object
+      description: The §5.5 canonical decision projection.
+      properties:
+        decisionId: { type: string }
+        time: { type: string }
+        evalPoint: { type: string }
+        advisory: { type: boolean }
+        decision: { type: string }
+        wouldDecision: { type: string }
+        ruleIds: { type: array, items: { type: string } }
+        policySetHash: { type: string }
+        severity: { type: string }
+        requestId: { type: string }
+        subject: { type: object }
+        artifactDigest: { type: string }
+        workspace: { type: string }
+        principal: { type: string }
+        evidence: { type: object }
+        reason: { type: string }
+        entryHash: { type: string }
+        prevHash: { type: string }

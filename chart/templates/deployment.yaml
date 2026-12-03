@@ -1,0 +1,196 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "weftplane-gate.fullname" . }}
+  labels:
+    {{- include "weftplane-gate.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "weftplane-gate.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "weftplane-gate.selectorLabels" . | nindent 8 }}
+    spec:
+      {{- if or .Values.conditionWriter.enabled .Values.namespaceClass.enabled }}
+      {{- /* SHA-4 ruling: automount is acceptable for the gate pod — the
+      SA token is the condition writer's and the namespace-class reader's
+      only credential, and their RBAC is scoped to the status subresources
+      and read-only namespace GETs. */}}
+      automountServiceAccountToken: true
+      serviceAccountName: {{ include "weftplane-gate.fullname" . }}
+      {{- else }}
+      automountServiceAccountToken: false # no in-cluster API calls when the writers are off (L-3)
+      {{- end }}
+      securityContext: # pod-level hardening (M-6); matches distroless nonroot UID/GID
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: {{ .Chart.Name }}
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default (printf "v%s" .Chart.AppVersion) }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- with .Values.imagePullSecrets }}
+          imagePullSecrets:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          env:
+            # Ports; the process, service, and probes agree (§7.2).
+            - name: PORT
+              value: {{ .Values.opsPort | quote }}
+            - name: ADMIT_PORT
+              value: {{ .Values.admissionPort | quote }}
+            - name: GATE_SERVICE_ACCOUNT
+              value: {{ .Values.gateServiceAccount | quote }}
+            {{- if .Values.policyPacksFile }}
+            - name: GATE_POLICIES_FILE
+              value: {{ .Values.policyPacksFile | quote }}
+            {{- end }}
+            {{- if .Values.roots.keyringFile }}
+            - name: WEFTPLANE_GATE_KEYRING
+              value: {{ .Values.roots.keyringFile | quote }}
+            {{- end }}
+            {{- if .Values.roots.rekorFile }}
+            - name: WEFTPLANE_GATE_REKOR
+              value: {{ .Values.roots.rekorFile | quote }}
+            {{- end }}
+            {{- if .Values.roots.fulcioFile }}
+            - name: WEFTPLANE_GATE_FULCIO
+              value: {{ .Values.roots.fulcioFile | quote }}
+            {{- end }}
+            {{- if .Values.roots.identityAllowlist }}
+            - name: WEFTPLANE_GATE_IDENTITY_ALLOWLIST
+              value: {{ .Values.roots.identityAllowlist | quote }}
+            {{- end }}
+            {{- if .Values.roots.ociBackend }}
+            - name: WEFTPLANE_GATE_OCI_BACKEND
+              value: {{ .Values.roots.ociBackend | quote }}
+            {{- end }}
+            {{- if .Values.roots.ociCredentialsSecret }}
+            - name: WEFTPLANE_GATE_OCI_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.roots.ociCredentialsSecret }}
+                  key: username
+            - name: WEFTPLANE_GATE_OCI_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.roots.ociCredentialsSecret }}
+                  key: password
+            {{- end }}
+            {{- if .Values.conditionWriter.enabled }}
+            - name: GATE_CONDITION_WRITER
+              value: "on"
+            {{- end }}
+            {{- if .Values.namespaceClass.enabled }}
+            - name: GATE_NAMESPACE_CLASS
+              value: "on"
+            {{- end }}
+            {{- if .Values.registry.url }}
+            - name: GATE_REGISTRY_URL
+              value: {{ .Values.registry.url | quote }}
+            {{- end }}
+            {{- if .Values.core.url }}
+            - name: GATE_CORE_URL
+              value: {{ .Values.core.url | quote }}
+            {{- end }}
+            {{- if .Values.postgres.existingSecret }}
+            {{- /* G-4: the credential-bearing DSN is only ever secret-sourced —
+            no plaintext fallback lands in the manifest. */}}
+            - name: GATE_POSTGRES_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.postgres.existingSecret }}
+                  key: {{ .Values.postgres.secretKey }}
+            {{- end }}
+            {{- if .Values.core.tls.existingSecret }}
+            - name: GATE_CORE_TLS_CERT
+              value: /etc/weftplane-gate/core-tls/{{ .Values.core.tls.certKey }}
+            - name: GATE_CORE_TLS_KEY
+              value: /etc/weftplane-gate/core-tls/{{ .Values.core.tls.keyKey }}
+            {{- end }}
+            {{- if .Values.core.tls.clientCASecret }}
+            - name: GATE_CORE_TLS_CA
+              value: /etc/weftplane-gate/core-ca/{{ .Values.core.tls.clientCAKey }}
+            {{- end }}
+            {{- if .Values.tls.secretName }}
+            - name: WEFTPLANE_GATE_TLS_CERT
+              value: /etc/weftplane-gate/tls/tls.crt
+            - name: WEFTPLANE_GATE_TLS_KEY
+              value: /etc/weftplane-gate/tls/tls.key
+            {{- if .Values.tls.clientCAKey }}
+            - name: WEFTPLANE_GATE_CLIENT_CA
+              value: /etc/weftplane-gate/tls/{{ .Values.tls.clientCAKey }}
+            - name: GATE_POLICY_CLIENTS
+              value: {{ .Values.policyClients | quote }}
+            {{- end }}
+            {{- end }}
+          ports:
+            - name: ops
+              containerPort: {{ .Values.opsPort }}
+              protocol: TCP
+            - name: admission
+              containerPort: {{ .Values.admissionPort }}
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: {{ .Values.probes.livenessPath }}
+              port: ops
+          readinessProbe:
+            httpGet:
+              path: {{ .Values.probes.readinessPath }}
+              port: ops
+          volumeMounts:
+            {{- if .Values.tls.secretName }}
+            - name: tls
+              mountPath: /etc/weftplane-gate/tls
+              readOnly: true
+            {{- end }}
+            {{- if .Values.roots.existingSecret }}
+            - name: roots
+              mountPath: /etc/weftplane-gate/roots
+              readOnly: true
+            {{- end }}
+            {{- if .Values.core.tls.existingSecret }}
+            - name: core-tls
+              mountPath: /etc/weftplane-gate/core-tls
+              readOnly: true
+            {{- end }}
+            {{- if .Values.core.tls.clientCASecret }}
+            - name: core-ca
+              mountPath: /etc/weftplane-gate/core-ca
+              readOnly: true
+            {{- end }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+      volumes:
+        {{- if .Values.tls.secretName }}
+        - name: tls
+          secret:
+            secretName: {{ .Values.tls.secretName }}
+        {{- end }}
+        {{- if .Values.roots.existingSecret }}
+        - name: roots
+          secret:
+            secretName: {{ .Values.roots.existingSecret }}
+        {{- end }}
+        {{- if .Values.core.tls.existingSecret }}
+        - name: core-tls
+          secret:
+            secretName: {{ .Values.core.tls.existingSecret }}
+        {{- end }}
+        {{- if .Values.core.tls.clientCASecret }}
+        - name: core-ca
+          secret:
+            secretName: {{ .Values.core.tls.clientCASecret }}
+        {{- end }}
