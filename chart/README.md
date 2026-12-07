@@ -20,9 +20,9 @@ neither produces a gate that denies every admission. Example:
 
 ```yaml
 registry:
-  url: http://weftplane-registry.weftplane-system.svc.cluster.local:8080
+  url: http://weftplane-registry.weftplane.svc:8080
 core:
-  url: weftplane-core.weftplane-system.svc.cluster.local:9443
+  url: http://weftplane-core.weftplane.svc:9443
   tls:
     # sa/gate client keypair (CN=sa/gate, signed by Core's client CA)
     existingSecret: weftplane-gate-core-tls
@@ -32,6 +32,23 @@ core:
 
 `core.url` speaks mTLS ConnectRPC on Core's `:9443`, so the `core.tls.*`
 secrets above are required alongside it.
+
+## Trust material
+
+The verification roots (`roots.keyringFile` / `rekorFile` / `fulcioFile`)
+and the sa/gate client CA are plain PEM files — generate P-256 key
+material with the named-curve default:
+
+```sh
+openssl ecparam -name prime256v1 -genkey -noout -out key.pem
+# Self-signed root (e.g. for the client CA bundle):
+openssl req -new -x509 -key key.pem -sha256 -days 3650 \
+  -subj "/CN=weftplane-client-ca" -out ca.crt
+```
+
+**macOS warning**: `/usr/bin/openssl` is LibreSSL. Never pass
+`-param_enc explicit` — Go's `crypto/x509` rejects explicit-curve EC
+keys; the named-curve form above is the one it parses.
 
 ## Values
 
@@ -51,7 +68,7 @@ secrets above are required alongside it.
 | `networkPolicy.*` | `enabled: true` | Default-deny NetworkPolicy: 9443 from kube-apiserver + mTLS peers (release namespace / `allowedPeerNamespaces`), 8081 probes; pin `apiserverIngressCIDR`/`allowEgressCIDR` per cluster |
 | `networkPolicy.registryPodPorts` | `[5000, 8080]` | Registry **pod** ports (policies match post-DNAT, so ClusterIP calls surface the backing pod's port, not 443) — a missing port makes `Record()` fail-closed-deny |
 | `networkPolicy.apiserverPodPorts` | `[6443]` | kube-apiserver pod port — the default/kubernetes endpoint surfaces `nodeIP:6443` after DNAT; without it the namespace-class source and condition writer blackhole |
-| `gateServiceAccount` | `system:serviceaccount:weftplane-system:weftplane-gate` | Gate's own SA identity string (self-write short-circuit, §5.1). **Must equal the rendered pod ServiceAccount**: `system:serviceaccount:<release namespace>:<release>-gate` (the chart's fullname helper). The default matches only release `weftplane` in namespace `weftplane-system`; any other release/namespace name must override it |
+| `gateServiceAccount` | `""` (computed) | Gate's own SA identity string (self-write short-circuit, §5.1). Empty = computed as `system:serviceaccount:<release namespace>:<fullname>` — the exact subject of the pod's `serviceAccountName` — so the pin matches **any** release name and namespace. Override only if you rename the SA out-of-band |
 | `policyPacksFile` | `""` | Path to policy-packs JSON. **Env-only today**: the chart creates no ConfigMap or volume mount for it and the container runs with a read-only root filesystem, so the knob has no effect until you add a ConfigMap + volume yourself (or bake the packs into a custom image). Absent: the baseline invariants + default-deny enforce |
 | `policyClients` | `"sa/gateway"` | Comma-separated caller identities allowed to Get compiled policy documents over mTLS (byte-exact principal format; mounts only with `tls.clientCAKey` set) |
 | `registry.url` | `""` | **REQUIRED for admission to allow**: Registry C2 records URL — the publish-state-at-admission source. Unset ⇒ every admission denies fail-closed on the record input |

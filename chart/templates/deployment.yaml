@@ -45,7 +45,7 @@ spec:
             - name: ADMIT_PORT
               value: {{ .Values.admissionPort | quote }}
             - name: GATE_SERVICE_ACCOUNT
-              value: {{ .Values.gateServiceAccount | quote }}
+              value: {{ .Values.gateServiceAccount | default (printf "system:serviceaccount:%s:%s" .Release.Namespace (include "weftplane-gate.fullname" .)) | quote }}
             {{- if .Values.policyPacksFile }}
             - name: GATE_POLICIES_FILE
               value: {{ .Values.policyPacksFile | quote }}

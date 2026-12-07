@@ -39,8 +39,11 @@ tls:
 # no trimming or case-folding. Mounts only with tls.clientCAKey set.
 policyClients: "sa/gateway"
 
-# Gate's own k8s service-account identity for the self-write
-gateServiceAccount: system:serviceaccount:weftplane-system:weftplane-gate
+# Gate's own k8s service-account identity for the self-write. Empty:
+# computed as system:serviceaccount:<release namespace>:<chart fullname>
+# (the same subject the pod's serviceAccountName renders), so it matches
+# any release name/namespace. Override only if the pod SA differs.
+gateServiceAccount: ""
 
 # Policy packs (JSON, [{"name","mode","rules":[...]}]). Absent: the
 # baseline invariants + default-deny enforce.
