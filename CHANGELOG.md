@@ -1,7 +1,17 @@
-# weftplane-gate — v1.0.0
+# weftplane-gate — Changelog
 
 Policy enforcement: admission webhook, cosign verification, approval
 workflow, and runtime-policy distribution.
+
+## v1.0.1 (2026-12-05)
+
+Re-cut from the consolidated post-GA main; republishes the component's
+image and chart from current source. No functional changes in this cut.
+
+Install: `helm pull oci://ghcr.io/weftplane/weftplane-gate --version 1.0.1`
+(image tag `v1.0.1`).
+
+## v1.0.0
 
 ## Added
 

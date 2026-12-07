@@ -10,7 +10,7 @@ Part of the [Weftplane](https://github.com/weftplane/weftplane) platform.
 
 ## Status
 
-**v1.0.0.** Implemented per [docs/design-gate.md](docs/design-gate.md):
+**v1.0.1.** Implemented per [docs/design-gate.md](docs/design-gate.md):
 
 - **Decision records + audit chain** (`internal/audit`) — §4.1 rows, §4.2
   write-ahead hash chain (`entry_hash = sha256(prev ‖ canonical payload)`,

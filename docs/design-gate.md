@@ -1,19 +1,12 @@
 # Weftplane Gate — Design
 
-| Field | Value |
-|---|---|
-| Document | `design-gate.md` |
-| Status | Current — v1.0.0 |
-| Scope | Policy engine: CEL/Rego rule DSL, fail-closed admission webhooks, publish/promotion/runtime evaluation points, approval workflows, policy-decision audit chain, publish-pending visibility at admission |
-| Parent | `design-platform.md` (Approved v1.0) |
-| Siblings | `design-core.md`, `design-registry.md`, `design-operator.md`, `design-fleet.md`, `design-gateway.md` |
-| Design decisions | §12 |
+> Design record for weftplane-gate. Platform-wide context: [design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md). Sibling records: [design-core.md](https://github.com/weftplane/weftplane-core/blob/main/docs/design-core.md), [design-registry.md](https://github.com/weftplane/weftplane-registry/blob/main/docs/design-registry.md), [design-operator.md](https://github.com/weftplane/weftplane-operator/blob/main/docs/design-operator.md), [design-fleet.md](https://github.com/weftplane/weftplane-fleet/blob/main/docs/design-fleet.md), [design-gateway.md](https://github.com/weftplane/weftplane-gateway/blob/main/docs/design-gateway.md).
 
 ---
 
 ## 1. Purpose
 
-Gate (`weftplane-gate` repo) is the platform's **policy decision point**. The platform design (`design-platform.md`) assigns it a fixed evaluation-point set and nothing else:
+Gate (`weftplane-gate` repo) is the platform's **policy decision point**. The platform design ([design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md)) assigns it a fixed evaluation-point set and nothing else:
 
 1. **Publish** — artifact shape, licenses, signing, SBOM (Core sequences the call; §6.2).
 2. **Promotion/Curation** — reviewer rules for `verified`/`featured` transitions (Core sequences; Registry records the requested transition, §6.2).
@@ -126,7 +119,7 @@ The v1.0.0 release ships Gate-lite mode plus the approval workflow and runtime-p
 
 ### 3.3 Input dependencies, staleness bounds, and the advisory pre-checks
 
-Gate is a spoke that consumes both siblings synchronously at admission time. The Gate→Registry reads are a documented exception to hub-and-spoke (design-platform.md §6.3): spokes never call each other for orchestration or mutations, but Gate performs read-only Registry metadata reads — resolve, verification status, pull-credentials — which are part of the Registry's record service surface. Publish state is **in** that set: Gate pulls it directly from the Registry (60 s cache, §5.7) — Core remaining its sole writer is a write-side fact and does not force a Core-served read (§5.7). The exception is recorded in the umbrella decision log (design-platform.md):
+Gate is a spoke that consumes both siblings synchronously at admission time. The Gate→Registry reads are a documented exception to hub-and-spoke ([design-platform.md §6.3](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md)): spokes never call each other for orchestration or mutations, but Gate performs read-only Registry metadata reads — resolve, verification status, pull-credentials — which are part of the Registry's record service surface. Publish state is **in** that set: Gate pulls it directly from the Registry (60 s cache, §5.7) — Core remaining its sole writer is a write-side fact and does not force a Core-served read (§5.7). The exception is recorded in the umbrella decision log ([design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md)):
 
 | Input | Source | Contract | Staleness / availability bound | On unavailable |
 |---|---|---|---|---|
@@ -714,7 +707,7 @@ No `create`/`delete`/`deletecollection` on any `agents.weftplane.io` kind — Ga
 
 ### 7.3 Threat model (approval gaming, policy bypass, registry poisoning)
 
-Gate carries the adversarial analysis for the policy layer. Inheriting the platform trust model (design-platform.md §4): publishers untrusted, network untrusted, other tenants untrusted; Gate assumes a hostile writer on every path it watches.
+Gate carries the adversarial analysis for the policy layer. Inheriting the platform trust model ([design-platform.md §4](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md)): publishers untrusted, network untrusted, other tenants untrusted; Gate assumes a hostile writer on every path it watches.
 
 | Threat | Vector | Mitigation |
 |---|---|---|
@@ -774,7 +767,7 @@ Additive or profile-scoped future work; none of these gate the core admission, v
 | Item | Description | Coordination |
 |---|---|---|
 | Per-cluster defense-in-depth profile | Policy-snapshot distribution and audit-forwarding channel over the Fleet control stream, plus the workload-cluster counterpart to the enforcement-presence probe (design-core.md §7.9) | Fleet (`design-fleet.md`) |
-| Air-gapped Fulcio/Rekor mirror | Local Rekor mirror vs bundle-only verification; mirror refresh procedure | Gate, with the air-gap profile (`design-platform.md`) |
+| Air-gapped Fulcio/Rekor mirror | Local Rekor mirror vs bundle-only verification; mirror refresh procedure | Gate, with the air-gap profile ([design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md)) |
 | Runtime-policy contract evolution | Additive schema growth under `wfpolicy/v1` (§5.9), co-owned field shapes | Gateway (`design-gateway.md`) |
 | `severity` field on `AgentPolicy` rules | Additive `v1alpha1` schema change (§5.2), plus policy-pack authoring UX | Operator (schema); Console (authoring) |
 | Approval delegation | Not supported in v1.0 — use groups (§5.6); revisit semantics with Core IAM | Core (IAM) + Gate |
