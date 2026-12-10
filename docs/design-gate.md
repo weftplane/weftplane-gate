@@ -258,7 +258,7 @@ The admission contract (also inventoried in design-operator.md §3.4; the Operat
 | Name | `weftplane-gate-policy.weftplane.io` |
 | Type | `ValidatingWebhookConfiguration` |
 | Owner annotation | `weftplane.io/webhook-owner: gate` (stamped by Gate's chart; design-core.md §7.9's enforcement-presence probe identifies Gate's webhook by this annotation) |
-| Matching rules | `CREATE`/`UPDATE` on `agentreleases`, `agentdefinitions`, `mpcartifacts` — group `agents.weftplane.io` (design-operator.md §3.4). `DELETE` not matched. `AgentPolicy`/`AgentFleet`/`AgentSkill`/`AgentPrompt`/`AgentWorkflow` **not** matched (policy writes are RBAC-guarded and audited, not admission-gated — §5.2; skills/prompts verify post-admission). Skills/prompts stay out of the matching: referred skill/prompt/mcp *content* is nonetheless signature-enforced at admission of the **referencing** CR via `gate.baseline.referrals-verified` (§5.2/§5.8.6) — that admission, not post-admission `Verified`, is the enforcement point |
+| Matching rules | `CREATE`/`UPDATE` on `agentreleases`, `agentdefinitions`, `mcpartifacts` — group `agents.weftplane.io` (design-operator.md §3.4). `DELETE` not matched. `AgentPolicy`/`AgentFleet`/`AgentSkill`/`AgentPrompt`/`AgentWorkflow` **not** matched (policy writes are RBAC-guarded and audited, not admission-gated — §5.2; skills/prompts verify post-admission). Skills/prompts stay out of the matching: referred skill/prompt/mcp *content* is nonetheless signature-enforced at admission of the **referencing** CR via `gate.baseline.referrals-verified` (§5.2/§5.8.6) — that admission, not post-admission `Verified`, is the enforcement point |
 | `failurePolicy` | **`Fail`** — Gate unavailable ⇒ CR writes denied; Gate availability is on the deploy critical path (running workloads unaffected) |
 | `sideEffects` | `None` (dryRun-safe) |
 | `admissionReviewVersions` | `v1` |
@@ -687,7 +687,7 @@ Gate's ServiceAccount (`sa/gate`, SPIFFE identity) — deny-by-default, no clust
 
 | Resource | Verbs | Why |
 |---|---|---|
-| `agents.weftplane.io/agentreleases, agentdefinitions, mpcartifacts, agentskills, agentprompts` | get, list, watch | controllers watch; admission reads via informer cache |
+| `agents.weftplane.io/agentreleases, agentdefinitions, mcpartifacts, agentskills, agentprompts` | get, list, watch | controllers watch; admission reads via informer cache |
 | `…/agentreleases, …, agentprompts` (+ `/status` subresources) | update, patch | post-admission writes: decision-id annotation (main resource) + `PolicyCompliant`/`Verified` (status) — §4.3 |
 | `agents.weftplane.io/agentpolicies` (+ `/status`) | get, list, watch, update, patch | policy compiler input + Gate-owned status (`PolicyActive`, design-operator.md §4.6) |
 | `events.k8s.io/events` | create, patch | event recording |
