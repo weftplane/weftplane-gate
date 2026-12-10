@@ -3,6 +3,36 @@
 Policy enforcement: admission webhook, cosign verification, approval
 workflow, and runtime-policy distribution.
 
+## v1.0.4 (2026-12-10)
+
+### Fixed
+
+- **Admission: honor `request.dryRun`.** The VWC declared `sideEffects:
+  None` while the handler wrote a decision row (and, for
+  require-approval, bound an approval and compiled runtime documents) on
+  every admission — so `kubectl --dry-run=server` mutated Gate state.
+  The handler now decodes `dryRun`, still evaluates and returns the
+  verdict, and skips the write-ahead row, approval binding, condition
+  stamp, and runtime-doc compile on dry runs. The VWC now declares
+  `sideEffects: NoneOnDryRun` to match.
+- **Admission: bound total input resolution.** The sequential input fan-in
+  (identity, namespace class, registry record, quota, verification,
+  referrals) ran per-input 2 s budgets whose sum could pass the 10 s VWC
+  timeout, so the apiserver could abort before Gate returned its own
+  fail-closed deny. A shared 8 s evaluation budget now caps the whole
+  fan-in, leaving room for the write-ahead record and the response.
+- **Chart: NOTES.txt warns when enforcement renders nothing.** With
+  `webhook.enabled=true` and an empty `tls.secretName` the chart renders
+  no VWC; install output now says so explicitly instead of leaving the
+  cluster silently ungated.
+- **Docs:** corrected the claim that `failurePolicy: Fail` only bites once
+  the Service has endpoints (it denies matched writes from the moment the
+  VWC exists, endpoints or not), and recorded the VWC as a regular
+  resource rather than a readiness-gated post-install hook.
+
+Install: `helm pull oci://ghcr.io/weftplane/weftplane-gate --version 1.0.4`
+(image tag `v1.0.4`).
+
 ## v1.0.3 (2026-12-10)
 
 ### Fixed

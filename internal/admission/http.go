@@ -94,7 +94,13 @@ type admissionRequest struct {
 	} `json:"kind"`
 	Name      string `json:"name,omitempty"`
 	Namespace string `json:"namespace,omitempty"`
-	UserInfo  struct {
+	// DryRun is set on kubectl --dry-run=server and apiserver-side dry-run
+	// admissions. The VWC declares sideEffects: NoneOnDryRun, so the handler
+	// must honor the flag: the verdict is still evaluated and returned, but
+	// the write-ahead row, approval binding, condition stamp, and runtime
+	// document compile are skipped (a dry run must not mutate Gate state).
+	DryRun   *bool `json:"dryRun,omitempty"`
+	UserInfo struct {
 		Username string `json:"username"`
 	} `json:"userInfo"`
 	Object json.RawMessage `json:"object,omitempty"`
@@ -144,6 +150,7 @@ func (g *Gate) serveAdmission(w http.ResponseWriter, r *http.Request) {
 		RequestID:  req.UID,
 		Username:   req.UserInfo.Username,
 		Operation:  req.Operation,
+		DryRun:     req.DryRun != nil && *req.DryRun,
 		Kind:       req.Kind.Kind,
 		Subject:    audit.Subject{Kind: req.Kind.Kind, Namespace: req.Namespace, Name: req.Name},
 		Object:     req.Object,

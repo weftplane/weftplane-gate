@@ -349,6 +349,31 @@ func TestAdvisoryAllowStampsNothing(t *testing.T) {
 	}
 }
 
+// A dry-run allow stamps nothing: the condition fan-out is a write.
+func TestAdmissionDryRunAllowStampsNothing(t *testing.T) {
+	g, _, _, _ := testGate(t)
+	f := newConditionFake(t, conditionObject(map[string]any{
+		"artifact": map[string]any{"digest": testDigest, "repository": testRepo},
+	}))
+	g.Conditions = conditionWriter(t, f.srv.URL)
+	ev := bindEval(nil)
+	ev.DryRun = true
+	v, err := g.Admit(context.Background(), ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.Decision != audit.DecisionAllow {
+		t.Fatalf("want allow, got %+v", v)
+	}
+	deadline := time.Now().Add(300 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if f.putCount() > 0 {
+			t.Fatalf("dry-run allow must stamp nothing, got %d puts", f.putCount())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 // TestRequireApprovalAdmitStampsNoAllowed pins that the park is the only
 // admit-path stamp for a require-approval verdict: ApprovalPending lands,
 // PolicyAllowed never does.

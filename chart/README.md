@@ -95,9 +95,14 @@ annotation `weftplane.io/webhook-owner: gate`) when `webhook.enabled` is
 true **and** `tls.secretName` is set. It matches `CREATE`/`UPDATE` on
 `agentreleases`, `agentdefinitions`, and `mcpartifacts` in
 `agents.weftplane.io/v1alpha1` and posts to `/admission` on the chart
-Service's admission port. Unlike the 1.0.1 operator hook Job, it is a
-regular chart resource — Helm creates it with the release, and the
-`Fail` policy only bites once the Service has endpoints.
+Service's admission port, with `sideEffects: NoneOnDryRun` (dry-run
+admissions are evaluated, but Gate skips its writes). Unlike the 1.0.1
+operator hook Job, it is a regular chart resource — Helm creates it with
+the release. `failurePolicy: Fail` denies every matched write from the
+moment the VWC exists, including while the Service has no endpoints
+(the apiserver's call fails, which Fail turns into a denial), so a fresh
+install must not write matched CRs before Gate is Ready and an upgrade
+keeps the old pod serving throughout.
 
 `caBundle` is copied from `ca.crt` in `tls.secretName` via Helm's cluster
 lookup. Provision that secret **before** install with the same CA that

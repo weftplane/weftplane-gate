@@ -34,6 +34,17 @@ import (
 // input, §5.1 deny shapes).
 const inputBudget = 2 * time.Second
 
+// evalBudget bounds ALL input resolution for one admission: the inputs run
+// sequentially, so without a shared deadline six 2 s per-input budgets sum
+// past the VWC's 10 s timeout — the apiserver would abort before Gate could
+// return its own fail-closed deny (naming the unevaluated rules). 8 s
+// leaves ~2 s for the write-ahead record and the response; that margin is
+// an estimate, not a guarantee: the audit/approval stores carry their own
+// 5 s per-op internal timeouts, so a contended store can still overrun the
+// VWC timeout — the apiserver then denies fail-closed without Gate's own
+// message.
+const evalBudget = 8 * time.Second
+
 // ErrNoQuota reports that the workspace has no quota configured for the
 // kind — distinct from an unavailable snapshot (which denies): v0.x treats
 // an absent quota as no bound (Core is the quota authority).
@@ -109,8 +120,13 @@ type Gate struct {
 // Evaluation is the trimmed input for one evaluation, shared by the webhook
 // path (deploy-admission, binding) and the eval API (advisory points).
 type Evaluation struct {
-	EvalPoint  string
-	Advisory   bool
+	EvalPoint string
+	Advisory  bool
+	// DryRun marks an apiserver dry-run admission: the verdict is evaluated
+	// and returned, but every side effect (decision row, approval bind,
+	// condition stamp, runtime-doc compile) is skipped. The VWC declares
+	// sideEffects: NoneOnDryRun to match.
+	DryRun     bool
 	RequestID  string
 	Username   string
 	Operation  string
@@ -138,7 +154,10 @@ type Verdict struct {
 }
 
 // run evaluates one request end-to-end (§6.1 steps 1-5). The returned
-// verdict is always recorded (write-ahead) unless recorded==false.
+// verdict is recorded write-ahead on the enforcing path; advisory evals
+// record advisory rows; a dry-run admission (ev.DryRun) skips every write
+// (row, approval bind, condition stamp, runtime-doc compile) and answers
+// with the evaluated verdict alone.
 func (g *Gate) run(ctx context.Context, ev *Evaluation) (*Verdict, error) {
 	if g.Now == nil {
 		g.Now = time.Now
@@ -157,10 +176,16 @@ func (g *Gate) run(ctx context.Context, ev *Evaluation) (*Verdict, error) {
 	// qualifies: a body-supplied username (the review is cert-less) cannot
 	// use this path to skip evaluation of a create. Residual: a forged
 	// UPDATE review naming the gate SA still short-circuits — the
-	// NetworkPolicy limiting 9443 ingress to kube-apiserver is the control.
+	// NetworkPolicy on 9443 is the control, and it only confines callers
+	// when apiserverIngressCIDR is pinned to the apiserver (the chart's
+	// shipped default is 0.0.0.0/0: pin it on real installs).
 	if !ev.Advisory && ev.Operation == "UPDATE" && ev.Username == g.GateSA && matchedKind(ev.Kind) {
 		return &Verdict{Decision: audit.DecisionAllow, Reason: ReasonSelfWrite, Message: "self-write short-circuit"}, nil
 	}
+
+	// One shared budget for the sequential input fan-in (see evalBudget).
+	evalCtx, cancelEval := context.WithTimeout(ctx, evalBudget)
+	defer cancelEval()
 
 	in := &policy.Inputs{
 		Request: policy.Request{
@@ -176,7 +201,7 @@ func (g *Gate) run(ctx context.Context, ev *Evaluation) (*Verdict, error) {
 	}
 
 	// (1) identity. Failure denies fail-closed-inputs.
-	idCtx, cancelID := context.WithTimeout(ctx, inputBudget)
+	idCtx, cancelID := context.WithTimeout(evalCtx, inputBudget)
 	defer cancelID()
 	identity, err := g.Identity.Resolve(idCtx, ev.Username)
 	if err != nil {
@@ -192,7 +217,7 @@ func (g *Gate) run(ctx context.Context, ev *Evaluation) (*Verdict, error) {
 	// the request object — and resolution is fail-closed: an unresolved
 	// context is non-sandbox, so approval requirements stay enforced.
 	if g.Namespaces != nil && ev.Subject.Namespace != "" {
-		nsCtx, cancelNS := context.WithTimeout(ctx, inputBudget)
+		nsCtx, cancelNS := context.WithTimeout(evalCtx, inputBudget)
 		sandbox, nsErr := g.Namespaces.Sandbox(nsCtx, ev.Subject.Namespace)
 		cancelNS()
 		if nsErr != nil {
@@ -223,7 +248,7 @@ func (g *Gate) run(ctx context.Context, ev *Evaluation) (*Verdict, error) {
 	// (2) Registry-recorded facts (C2 read).
 	var record policy.Artifact
 	if !digestless {
-		recCtx, cancelRec := context.WithTimeout(ctx, inputBudget)
+		recCtx, cancelRec := context.WithTimeout(evalCtx, inputBudget)
 		defer cancelRec()
 		var err error
 		record, err = g.Records.Record(recCtx, ev.Workspace, ev.Repo, ev.Digest)
@@ -236,7 +261,7 @@ func (g *Gate) run(ctx context.Context, ev *Evaluation) (*Verdict, error) {
 	}
 
 	// (3) Quota snapshot; no configured quota is an unbounded pass.
-	qCtx, cancelQ := context.WithTimeout(ctx, inputBudget)
+	qCtx, cancelQ := context.WithTimeout(evalCtx, inputBudget)
 	defer cancelQ()
 	quota, err := g.Quotas.Snapshot(qCtx, ev.Username, ev.Workspace, ev.quotaKind())
 	if err != nil && !errors.Is(err, ErrNoQuota) {
@@ -257,7 +282,7 @@ func (g *Gate) run(ctx context.Context, ev *Evaluation) (*Verdict, error) {
 	// past the VWC timeout — an expired budget is a verify error, which
 	// dependent rules deny unevaluated.
 	if !digestless {
-		vCtx, cancelV := context.WithTimeout(ctx, inputBudget)
+		vCtx, cancelV := context.WithTimeout(evalCtx, inputBudget)
 		vr, err := g.Verifier.VerifyDigest(vCtx, ev.Repo, ev.Digest)
 		cancelV()
 		if err != nil {
@@ -272,7 +297,7 @@ func (g *Gate) run(ctx context.Context, ev *Evaluation) (*Verdict, error) {
 	// wide object stall admission past the VWC timeout.
 	in.ReferralResults = map[string]verify.Result{}
 	if len(record.Referrals) > 0 {
-		rCtx, cancelR := context.WithTimeout(ctx, inputBudget)
+		rCtx, cancelR := context.WithTimeout(evalCtx, inputBudget)
 		defer cancelR()
 		for _, ref := range record.Referrals {
 			if !internalKind(ref.Kind) || ref.ResolvedDigest == externalDigest {
@@ -310,7 +335,7 @@ func (g *Gate) run(ctx context.Context, ev *Evaluation) (*Verdict, error) {
 	// require-approval row is never left standing alone).
 	decisionID := ""
 	approvalID := ""
-	if v.Decision == audit.DecisionRequireApproval && !ev.Advisory && res.Approval != nil {
+	if v.Decision == audit.DecisionRequireApproval && !ev.Advisory && !ev.DryRun && res.Approval != nil {
 		decisionID = audit.NewUUIDv7()
 		var bindErr error
 		approvalID, bindErr = g.bindApproval(ev, res, decisionID)
@@ -319,23 +344,28 @@ func (g *Gate) run(ctx context.Context, ev *Evaluation) (*Verdict, error) {
 		}
 	}
 
-	// (4) write-ahead decision row — before the verdict is returned.
-	decisionID, err = g.record(ev, in, res, v, decisionID, approvalID)
-	if err != nil {
-		return &Verdict{
-			Decision: audit.DecisionDeny,
-			RuleIDs:  append([]string{}, res.RuleIDs...),
-			Reason:   audit.ReasonFailClosedAudit,
-			Severity: "critical",
-			Message:  "audit write failed; denying fail-closed (S2.7)",
-		}, nil
+	// (4) write-ahead decision row — before the verdict is returned. A
+	// dry-run admission skips it (and the condition stamp and compiles
+	// below): the review is answered but Gate state is untouched, matching
+	// the VWC's sideEffects: NoneOnDryRun declaration.
+	if !ev.DryRun {
+		decisionID, err = g.record(ev, in, res, v, decisionID, approvalID)
+		if err != nil {
+			return &Verdict{
+				Decision: audit.DecisionDeny,
+				RuleIDs:  append([]string{}, res.RuleIDs...),
+				Reason:   audit.ReasonFailClosedAudit,
+				Severity: "critical",
+				Message:  "audit write failed; denying fail-closed (S2.7)",
+			}, nil
+		}
+		v.DecisionID = decisionID
 	}
-	v.DecisionID = decisionID
 	// §4.11 matrix: a plain enforcing allow stamps True/PolicyAllowed — the
 	// positive signal the operator renders on (absent = no render under
 	// --policy-gate). Upsert semantics flip a previously-parked CR whose
 	// re-admission now allows. Advisory evals stamp nothing.
-	if v.Decision == audit.DecisionAllow && !ev.Advisory && g.Conditions != nil && matchedKind(ev.Kind) {
+	if v.Decision == audit.DecisionAllow && !ev.Advisory && !ev.DryRun && g.Conditions != nil && matchedKind(ev.Kind) {
 		g.Conditions.AllowedAsync(ev.Kind, ev.Subject.Namespace, ev.Subject.Name, v.RuleIDs)
 	}
 	// §5.9 compile-at-allow: an enforcing AgentRelease allow mints the
@@ -347,7 +377,7 @@ func (g *Gate) run(ctx context.Context, ev *Evaluation) (*Verdict, error) {
 	// (F-1): the workload is ephemeral and its claim must never poison the
 	// production pin ledger — no claim, no document, no distribution row;
 	// the boot re-derivation excludes their rows to match.
-	if v.Decision == audit.DecisionAllow && !ev.Advisory && g.PolicyDocs != nil &&
+	if v.Decision == audit.DecisionAllow && !ev.Advisory && !ev.DryRun && g.PolicyDocs != nil &&
 		ev.Kind == "AgentRelease" && ev.Digest != "" && !in.Sandbox {
 		go g.compilePolicy(ev, v)
 	}
@@ -358,7 +388,7 @@ func (g *Gate) run(ctx context.Context, ev *Evaluation) (*Verdict, error) {
 	// compiles, and never through the production Claim ledger. Async like
 	// the production compile: a refusal leaves the digest UNSERVED (the
 	// Gateway denies policy-unavailable — fail-closed) and logs.
-	if v.Decision == audit.DecisionAllow && !ev.Advisory && g.PolicyDocs != nil &&
+	if v.Decision == audit.DecisionAllow && !ev.Advisory && !ev.DryRun && g.PolicyDocs != nil &&
 		in.Sandbox && ev.Kind == "AgentDefinition" {
 		go g.compileSandboxPolicy(ev, v)
 	}
@@ -593,6 +623,9 @@ func (g *Gate) denyInputsUnavailable(ev *Evaluation, input string, rules []strin
 		Message:       fmt.Sprintf("policy could not be evaluated: %s unavailable; unevaluated rules: %s", input, strings.Join(rules, ", ")),
 		PolicySetHash: g.Engine.PolicySetHash(),
 	}
+	if ev.DryRun {
+		return v, nil
+	}
 	id, err := g.recordInputsDenied(ev, v, cause)
 	if err != nil {
 		return &Verdict{Decision: audit.DecisionDeny, Reason: audit.ReasonFailClosedAudit, Severity: "critical",
@@ -616,6 +649,9 @@ func (g *Gate) denyEvalError(ev *Evaluation, res *policy.Result, msg string) (*V
 	} else {
 		v.PolicySetHash = g.Engine.PolicySetHash()
 	}
+	if ev.DryRun {
+		return v, nil
+	}
 	id, err := g.recordDenied(ev, v, nil)
 	if err != nil {
 		return &Verdict{Decision: audit.DecisionDeny, Reason: audit.ReasonFailClosedAudit, Severity: "critical",
@@ -635,6 +671,9 @@ func (g *Gate) denyInputInvalid(ev *Evaluation, msg string) (*Verdict, error) {
 		Severity:      "critical",
 		Message:       "policy could not be evaluated: " + msg,
 		PolicySetHash: g.Engine.PolicySetHash(),
+	}
+	if ev.DryRun {
+		return v, nil
 	}
 	id, err := g.recordDenied(ev, v, map[string]any{"inputRejected": msg})
 	if err != nil {

@@ -1,0 +1,27 @@
+{{- if and .Values.webhook.enabled (not .Values.tls.secretName) }}
+WARNING: webhook.enabled=true but tls.secretName is empty.
+
+No ValidatingWebhookConfiguration was rendered: writes to agentreleases,
+agentdefinitions, and mcpartifacts are NOT admission-gated. Set
+tls.secretName to the pre-provisioned Secret holding tls.crt/tls.key/
+ca.crt, or set webhook.enabled=false explicitly if admission is wired
+out-of-band.
+{{- else if .Values.webhook.enabled }}
+Weftplane Gate is installed with admission enforcement enabled
+(ValidatingWebhookConfiguration weftplane-gate-policy.weftplane.io,
+failurePolicy: Fail).
+
+Every matched write is DENIED fail-closed until the Gate pod is Ready —
+including while the Service has no endpoints. caBundle is copied from
+ca.crt in tls.secretName via the cluster lookup; if it rendered empty
+(helm template/lint cannot look up Secrets), the apiserver's TLS
+handshake fails and every matched write is denied. Provision the Secret
+before install.
+
+Verify enforcement from Core: GET /readyz shows policyEnforced=true, and
+the core_policy_admission_present metric is 1.
+{{- else }}
+Weftplane Gate is installed with admission enforcement DISABLED
+(webhook.enabled=false). Matched CR writes are not policy-gated; ensure
+admission is wired out-of-band if that is not intended.
+{{- end }}

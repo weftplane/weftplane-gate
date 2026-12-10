@@ -52,6 +52,13 @@ type failingWriter struct{ err error }
 
 func (f *failingWriter) Append(*audit.Decision) error { return f.err }
 
+// failingIdentity forces the fail-closed-inputs path (identity unavailable).
+type failingIdentity struct{ err error }
+
+func (f failingIdentity) Resolve(context.Context, string) (policy.Identity, error) {
+	return policy.Identity{}, f.err
+}
+
 func testGate(t *testing.T) (*Gate, *audit.Store, *stubVerifier, *StubRecords) {
 	t.Helper()
 	engine, err := policy.NewEngine([]policy.Pack{{
@@ -105,6 +112,20 @@ func admissionUpdateBody(username string) []byte {
 // annotation key.
 func admissionBodyWithPin(username, pinKey string) []byte {
 	return admissionBodyWithPinOp(username, pinKey, "CREATE")
+}
+
+// admissionBodyDryRun is admissionBody with request.dryRun=true — the
+// kubectl --dry-run=server / apiserver-side dry-run shape the VWC's
+// sideEffects: NoneOnDryRun declaration promises the handler will serve
+// without writing.
+func admissionBodyDryRun(username string) []byte {
+	var req map[string]any
+	if err := json.Unmarshal(admissionBody(username), &req); err != nil {
+		panic(err)
+	}
+	req["request"].(map[string]any)["dryRun"] = true
+	body, _ := json.Marshal(req)
+	return body
 }
 
 // admissionBodyOp is admissionBody with an explicit operation — the
@@ -330,6 +351,86 @@ func TestAdmissionSignedCommittedAllows(t *testing.T) {
 	}
 	if len(mustTail(t, store, 10)) != 1 || mustTail(t, store, 1)[0].Decision != audit.DecisionAllow {
 		t.Fatal("allow not recorded")
+	}
+}
+
+// A dry-run admission is still evaluated — the deny verdict and its rules
+// come back exactly as for a real write — but Gate must not record a
+// decision row: the VWC declares sideEffects: NoneOnDryRun.
+func TestAdmissionDryRunDenySkipsDecisionRecord(t *testing.T) {
+	g, store, sv, _ := testGate(t)
+	sv.res[testDigest] = verify.Result{Status: verify.StatusUnsigned, CheckedAt: testNow}
+	env := postAdmission(t, g, admissionBodyDryRun("alice"))
+	if env.Response == nil || env.Response.Allowed {
+		t.Fatalf("dry-run deny verdict must still deny, got %+v", env)
+	}
+	if env.Response.Status == nil || env.Response.Status.Code != 422 ||
+		!strings.Contains(env.Response.Status.Message, "gate.signing.require-cosign") {
+		t.Fatalf("status = %+v, want 422 naming the denying rule", env.Response.Status)
+	}
+	if err := store.Verify(); err != nil {
+		t.Fatalf("chain: %v", err)
+	}
+	if tail := mustTail(t, store, 10); len(tail) != 0 {
+		t.Fatalf("dry-run must write no decision row, got %d", len(tail))
+	}
+}
+
+func TestAdmissionDryRunAllowSkipsRecord(t *testing.T) {
+	g, store, _, _ := testGate(t)
+	env := postAdmission(t, g, admissionBodyDryRun("alice"))
+	if env.Response == nil || !env.Response.Allowed {
+		t.Fatalf("dry-run allow verdict must still allow, got %+v", env)
+	}
+	if tail := mustTail(t, store, 10); len(tail) != 0 {
+		t.Fatalf("dry-run must write no decision row, got %d", len(tail))
+	}
+}
+
+// Fail-closed input paths skip their write-ahead rows on dry-run too — the
+// deny verdict and its cause still come back.
+func TestAdmissionDryRunInputsUnavailableSkipsRecord(t *testing.T) {
+	g, store, _, _ := testGate(t)
+	g.Identity = failingIdentity{err: errors.New("core unavailable")}
+	ev := bindEval(nil)
+	ev.DryRun = true
+	v, err := g.Admit(context.Background(), ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.Decision != audit.DecisionDeny || v.Reason != audit.ReasonFailClosedInputs {
+		t.Fatalf("want fail-closed-inputs deny, got %+v", v)
+	}
+	if !strings.Contains(v.Message, "identity mapping") {
+		t.Fatalf("message = %q, want the unavailable input named", v.Message)
+	}
+	if tail := mustTail(t, store, 10); len(tail) != 0 {
+		t.Fatalf("dry-run must write no decision row, got %d", len(tail))
+	}
+}
+
+// A dry-run require-approval verdict allows the dry run (park posture is
+// unchanged) but binds no approval and mints no decision id — the real
+// write re-admits with dryRun=false and binds then.
+func TestAdmissionDryRunRequireApprovalSkipsBinding(t *testing.T) {
+	g, store, svc := approvalBindingGate(t)
+	ev := bindEval(nil)
+	ev.DryRun = true
+	v, err := g.Admit(context.Background(), ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.Decision != audit.DecisionRequireApproval {
+		t.Fatalf("dry-run require-approval verdict must be evaluated, got %+v", v)
+	}
+	if v.DecisionID != "" {
+		t.Fatalf("dry-run must mint no decision id, got %q", v.DecisionID)
+	}
+	if list, _ := svc.Store.List(); len(list) != 0 {
+		t.Fatalf("dry-run must bind no approval, got %d", len(list))
+	}
+	if tail := mustTail(t, store, 10); len(tail) != 0 {
+		t.Fatalf("dry-run must write no decision row, got %d", len(tail))
 	}
 }
 

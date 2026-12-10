@@ -260,12 +260,12 @@ The admission contract (also inventoried in design-operator.md §3.4; the Operat
 | Owner annotation | `weftplane.io/webhook-owner: gate` (stamped by Gate's chart; design-core.md §7.9's enforcement-presence probe identifies Gate's webhook by this annotation) |
 | Matching rules | `CREATE`/`UPDATE` on `agentreleases`, `agentdefinitions`, `mcpartifacts` — group `agents.weftplane.io` (design-operator.md §3.4). `DELETE` not matched. `AgentPolicy`/`AgentFleet`/`AgentSkill`/`AgentPrompt`/`AgentWorkflow` **not** matched (policy writes are RBAC-guarded and audited, not admission-gated — §5.2; skills/prompts verify post-admission). Skills/prompts stay out of the matching: referred skill/prompt/mcp *content* is nonetheless signature-enforced at admission of the **referencing** CR via `gate.baseline.referrals-verified` (§5.2/§5.8.6) — that admission, not post-admission `Verified`, is the enforcement point |
 | `failurePolicy` | **`Fail`** — Gate unavailable ⇒ CR writes denied; Gate availability is on the deploy critical path (running workloads unaffected) |
-| `sideEffects` | `None` (dryRun-safe) |
+| `sideEffects` | `NoneOnDryRun` — dry-run admissions are evaluated but Gate skips every write (decision row, approval bind, condition stamp, runtime-doc compile) when `request.dryRun` is true; declaring `None` while writing would let server-side dry runs mutate Gate state |
 | `admissionReviewVersions` | `v1` |
-| Timeout | 10 s (internal evaluation budget 8 s; overrun = deny with unevaluated rules named) |
+| Timeout | 10 s — the sequential input fan-in (identity, namespace class, registry record, quota, verification, referrals) runs under ONE shared 8 s evaluation budget on top of the per-input 2 s budgets, so Gate returns its own fail-closed deny (with unevaluated rules named) before the apiserver's timeout |
 | `namespaceSelector` | none — Gate must see every `wp-*` namespace; Gate's own namespace is **not** excluded (unlike the Operator's self-exclusion), because Gate must not fail open on its own namespace; install ordering (§9) prevents self-lockout |
 | Serving cert | Platform intermediate CA via cert-manager, or chart-managed CA + leaf with `caBundle` pinned and rotated atomically (design-operator.md §7.2 machinery) |
-| Install ordering | Chart creates the VWC **after** the Gate Deployment reports Available (readiness-gated post-install hook) |
+| Install ordering | The chart creates the VWC as a **regular resource** alongside the Deployment (the 1.0.1 readiness-gated post-install hook Job failed on shell-less images and path-less VWCs). With `failurePolicy: Fail` every matched write is denied from the moment the VWC exists — including while the Service has no endpoints — so a fresh install writes no matched CRs before Gate is Ready; an upgrade keeps the old pod's endpoints live throughout |
 
 Response shapes:
 
@@ -585,7 +585,7 @@ Writer(Core/CLI/GitOps/kubectl)   apiserver            Gate webhook             
    │                                 │   Operator condition-wait → render only when PolicyCompliant=True
 ```
 
-Steps: (1) unmapped principal ⇒ **deny** (`gate.baseline.identity-mapped`). (2) Input fan-in is parallel with per-input 2 s budgets; an input that misses its budget or exceeds the 60 s staleness bound marks its dependent rules unevaluated. (3) Combinator per §5.2. (4) Write-ahead — audit-write failure ⇒ deny (`fail-closed-audit`). (5) Allow on a `require-approval` outcome still permits the CR write (desired state), with the approval flow (§6.4) governing the render. Total internal budget 8 s against the 10 s VWC timeout.
+Steps: (1) unmapped principal ⇒ **deny** (`gate.baseline.identity-mapped`). (2) Input fan-in runs sequentially under per-input 2 s budgets capped by one shared 8 s evaluation budget; an input that misses its budget or exceeds the 60 s staleness bound marks its dependent rules unevaluated. (3) Combinator per §5.2. (4) Write-ahead — audit-write failure ⇒ deny (`fail-closed-audit`). (5) Allow on a `require-approval` outcome still permits the CR write (desired state), with the approval flow (§6.4) governing the render. Total internal budget 8 s against the 10 s VWC timeout.
 
 ### 6.2 Publish-time evaluation
 
