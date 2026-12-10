@@ -146,6 +146,18 @@ func (s *Store) Append(d *audit.Decision) error {
 	if d.Outcome == "" {
 		d.Outcome = audit.OutcomePending
 	}
+	// A no-rules allow carries nil RuleIDs/PolicyIDs (Engine.PolicyIDs(nil)
+	// is nil); pgx encodes nil []string as SQL NULL, which the NOT NULL
+	// text[] columns refuse — every such allow would fail closed at append.
+	// Canonicalize to empty BEFORE EntryHash so the stored arrays are '{}'
+	// and match the hashed payload byte-exactly (stringsToAny already maps
+	// nil and empty alike, so the hash value is unchanged).
+	if d.RuleIDs == nil {
+		d.RuleIDs = []string{}
+	}
+	if d.PolicyIDs == nil {
+		d.PolicyIDs = []string{}
+	}
 	if err := d.Validate(); err != nil {
 		return err
 	}

@@ -530,3 +530,74 @@ func runSandboxNewestDrops(t *testing.T, s interface {
 		t.Fatalf("a sandbox newest must drop its group without fallback, got %d rows err %v", len(rows), err)
 	}
 }
+
+// A no-rules allow carries nil RuleIDs/PolicyIDs (Engine.PolicyIDs(nil) is
+// nil). pgx encodes nil []string as SQL NULL, which the NOT NULL text[]
+// columns refuse — so the live cluster denied every allow with "audit write
+// failed; denying fail-closed (S2.7)". Append must canonicalize nil to empty
+// before hashing; the hash is unchanged (stringsToAny maps nil and empty to
+// the same []any{}), but the stored arrays are '{}' and round-trip as empty
+// non-nil slices.
+func TestAuditContractNilRuleIDs(t *testing.T) {
+	s := newPGAudit(t)
+
+	d := contractDecision("01920000-0000-0000-0000-0000000000e9")
+	d.RuleIDs = nil
+	d.PolicyIDs = nil
+	if err := s.Append(d); err != nil {
+		t.Fatalf("append with nil rule/policy ids must succeed, got %v", err)
+	}
+	if d.RuleIDs == nil || d.PolicyIDs == nil {
+		t.Fatalf("Append must canonicalize nil slices to empty, got %#v/%#v", d.RuleIDs, d.PolicyIDs)
+	}
+	if err := s.Verify(); err != nil {
+		t.Fatalf("verify after nil-id append: %v", err)
+	}
+
+	// The read side must yield empty (non-nil) arrays — the projection's
+	// ruleIds must serialize as [] rather than null.
+	tail, err := s.Tail(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tail) != 1 {
+		t.Fatalf("tail: got %d rows", len(tail))
+	}
+	got := tail[0]
+	if got.RuleIDs == nil || len(got.RuleIDs) != 0 {
+		t.Fatalf("stored rule_ids must be empty non-nil, got %#v", got.RuleIDs)
+	}
+	if got.PolicyIDs == nil || len(got.PolicyIDs) != 0 {
+		t.Fatalf("stored policy_ids must be empty non-nil, got %#v", got.PolicyIDs)
+	}
+	if proj := got.Project(); proj.RuleIDs == nil || len(proj.RuleIDs) != 0 {
+		t.Fatalf("projection ruleIds must be [], got %#v", proj.RuleIDs)
+	}
+
+	// Nil and explicit-empty must hash identically: the canonicalization is
+	// storage-only, not a payload change.
+	mem := audit.NewStore()
+	ref := contractDecision(d.ID)
+	ref.RuleIDs = nil
+	ref.PolicyIDs = nil
+	if err := mem.Append(ref); err != nil {
+		t.Fatal(err)
+	}
+	if string(ref.EntryHash) != string(got.EntryHash) {
+		t.Fatal("nil and empty id slices must hash identically")
+	}
+
+	// A second append with explicit empty slices also succeeds and chains.
+	d2 := contractDecision("01920000-0000-0000-0000-0000000000ea")
+	d2.RuleIDs = []string{}
+	d2.PolicyIDs = []string{}
+	if err := s.Append(d2); err != nil {
+		t.Fatalf("append with explicit empty ids must succeed, got %v", err)
+	}
+	if string(d2.PrevHash) != string(d.EntryHash) {
+		t.Fatal("second append must link onto the first")
+	}
+	if err := s.Verify(); err != nil {
+		t.Fatalf("verify after second append: %v", err)
+	}
+}
