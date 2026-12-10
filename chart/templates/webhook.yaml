@@ -6,10 +6,12 @@
   This is a REGULAR chart resource, not an install hook. The 1.0.1 operator
   hook Job failed on every install (shell-less kubectl in a distroless
   image plus a path-less VWC) and left clusters without enforcement. Helm
-  creates this with the release, before the Deployment is Available; the
-  failurePolicy=Fail webhook only bites once the Service has endpoints, and
-  a Gate outage denies matched writes (the documented fail-closed posture)
-  rather than silently allowing them.
+  creates this with the release, before the Deployment is Available; until
+  the Gate pod is Ready every matched write is DENIED fail-closed (a call
+  to a Service with no endpoints fails, and failurePolicy=Fail turns that
+  into a denial). A fresh install writes no matched CRs before Gate is
+  Ready, and an upgrade keeps the old pod's endpoints live, so this is the
+  documented fail-closed posture rather than a silent allow.
 
   caBundle is read from the pre-provisioned TLS secret (.Values.tls.secretName,
   key ca.crt — already base64) via the cluster lookup. Provision that secret
