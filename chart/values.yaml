@@ -33,6 +33,14 @@ tls:
   secretName: ""
   clientCAKey: ""
 
+# §5.1 ValidatingWebhookConfiguration. Rendered only when tls.secretName is
+# also set: the webhook must be reachable over TLS with a pinned caBundle,
+# so a plaintext-9443 dev install gets no VWC (a Fail policy against an
+# unreachable webhook would deny every matched write). false is the escape
+# hatch for installs that wire admission out-of-band.
+webhook:
+  enabled: true
+
 # RuntimePolicy distribution: comma-separated caller identities
 # allowed to Get compiled documents over mTLS. Entries are byte-exact —
 # the principal format the gate extracts (URI SAN if present, else CN) —

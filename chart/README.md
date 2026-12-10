@@ -62,8 +62,9 @@ keys; the named-curve form above is the one it parses.
 | `opsPort` | `8081` | Ops port (`/healthz`, `/readyz`) |
 | `admissionPort` | `9443` | Admission webhook + eval API + decision reads |
 | `service.opsPort` / `service.admissionPort` | `8081` / `9443` | Service ports |
-| `tls.secretName` | `""` | Secret with `tls.crt`/`tls.key` terminating 9443; empty = plaintext (dev only, logged) |
+| `tls.secretName` | `""` | Secret with `tls.crt`/`tls.key` terminating 9443, plus `ca.crt` copied into the VWC `caBundle`; empty = plaintext (dev only, logged) and no VWC is rendered |
 | `tls.clientCAKey` | `""` | CA-bundle key in `tls.secretName` enabling client mTLS. **Without it the gate refuses to serve eval/audit/approvals on 9443** (only the cert-less webhook + `/healthz` answer) |
+| `webhook.enabled` | `true` | §5.1 `ValidatingWebhookConfiguration` (also requires `tls.secretName`). Matches CREATE/UPDATE on `agentreleases`, `agentdefinitions`, `mcpartifacts`; `failurePolicy: Fail`; owner annotation `weftplane.io/webhook-owner: gate`. Set `false` only when admission is wired out-of-band |
 | `postgres.existingSecret` / `postgres.secretKey` | `""` / `url` | Secret carrying the credential-bearing DSN (the only DSN source — no plaintext value is rendered) |
 | `networkPolicy.*` | `enabled: true` | Default-deny NetworkPolicy: 9443 from kube-apiserver + mTLS peers (release namespace / `allowedPeerNamespaces`), 8081 probes; pin `apiserverIngressCIDR`/`allowEgressCIDR` per cluster |
 | `networkPolicy.registryPodPorts` | `[5000, 8080]` | Registry **pod** ports (policies match post-DNAT, so ClusterIP calls surface the backing pod's port, not 443) — a missing port makes `Record()` fail-closed-deny |
@@ -88,7 +89,19 @@ keys; the named-curve form above is the one it parses.
 | `probes.livenessPath` | `/healthz` | Liveness probe path |
 | `probes.readinessPath` | `/readyz` | Readiness probe path |
 
-The `ValidatingWebhookConfiguration` (`failurePolicy: Fail`,
-`weftplane.io/webhook-owner: gate`, install-after-Available ordering)
-follows the ordering contract in design-gate.md §5.1/§9 — provision
-`tls.secretName` with the same CA the VWC pins as `caBundle`.
+The chart ships the §5.1 `ValidatingWebhookConfiguration`
+`weftplane-gate-policy.weftplane.io` (`failurePolicy: Fail`, owner
+annotation `weftplane.io/webhook-owner: gate`) when `webhook.enabled` is
+true **and** `tls.secretName` is set. It matches `CREATE`/`UPDATE` on
+`agentreleases`, `agentdefinitions`, and `mcpartifacts` in
+`agents.weftplane.io/v1alpha1` and posts to `/admission` on the chart
+Service's admission port. Unlike the 1.0.1 operator hook Job, it is a
+regular chart resource — Helm creates it with the release, and the
+`Fail` policy only bites once the Service has endpoints.
+
+`caBundle` is copied from `ca.crt` in `tls.secretName` via Helm's cluster
+lookup. Provision that secret **before** install with the same CA that
+signs the serving cert; `helm template`/`helm lint` cannot look up a
+secret and render an empty `caBundle`, which would deny every matched
+write fail-closed. Set `webhook.enabled=false` only when admission is
+wired out-of-band.

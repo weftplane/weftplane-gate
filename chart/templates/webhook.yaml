@@ -1,0 +1,66 @@
+{{- /*
+  §5.1 ValidatingWebhookConfiguration — the wiring that routes
+  agents.weftplane.io writes to Gate. Without it kube-apiserver never calls
+  /admission, so Gate's PolicyCompliant condition is never stamped.
+
+  This is a REGULAR chart resource, not an install hook. The 1.0.1 operator
+  hook Job failed on every install (shell-less kubectl in a distroless
+  image plus a path-less VWC) and left clusters without enforcement. Helm
+  creates this with the release, before the Deployment is Available; the
+  failurePolicy=Fail webhook only bites once the Service has endpoints, and
+  a Gate outage denies matched writes (the documented fail-closed posture)
+  rather than silently allowing them.
+
+  caBundle is read from the pre-provisioned TLS secret (.Values.tls.secretName,
+  key ca.crt — already base64) via the cluster lookup. Provision that secret
+  BEFORE install: an empty caBundle makes kube-apiserver reject the TLS
+  handshake, and every matched write is denied fail-closed. Cert generation
+  and rotation stay with cert-manager or the operator (design-operator.md
+  §7.2). `helm template`/`helm lint` cannot look up a secret, so they render
+  caBundle: "" without erroring.
+
+  Gate's own condition/annotation patches UPDATE the matched kinds from its
+  service account; internal/admission/gate.go short-circuits those
+  (reason=self-write) so they neither re-enter policy evaluation nor
+  deadlock against an input outage.
+
+  Escape hatch: webhook.enabled=false renders no VWC (e.g. a plaintext-9443
+  dev install, where the webhook is unreachable and a Fail policy would deny
+  every matched write).
+*/}}
+{{- if and .Values.webhook.enabled .Values.tls.secretName }}
+{{- $ca := lookup "v1" "Secret" .Release.Namespace .Values.tls.secretName }}
+{{- $caBundle := "" }}
+{{- if $ca }}
+{{- if $ca.data }}
+{{- $caBundle = index $ca.data "ca.crt" | default "" }}
+{{- end }}
+{{- end }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: weftplane-gate-policy.weftplane.io
+  labels:
+    {{- include "weftplane-gate.labels" . | nindent 4 }}
+  annotations:
+    weftplane.io/webhook-owner: gate
+webhooks:
+  - name: policy.weftplane.io
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: Fail
+    timeoutSeconds: 10
+    clientConfig:
+      caBundle: {{ $caBundle | quote }}
+      service:
+        namespace: {{ .Release.Namespace }}
+        name: {{ include "weftplane-gate.fullname" . }}
+        path: /admission
+        port: {{ .Values.service.admissionPort }}
+    rules:
+      - apiGroups: ["agents.weftplane.io"]
+        apiVersions: ["v1alpha1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["agentreleases", "agentdefinitions", "mcpartifacts"]
+        scope: "*"
+{{- end }}
