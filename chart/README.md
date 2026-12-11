@@ -63,15 +63,22 @@ policyPacks:
   - name: baseline
     mode: hard # hard gates admission; audit records would_decision only
     rules:
-      - id: gate.example.deny-latest
-        expression: image.tag == "latest"
+      - id: gate.example.deny-uncommitted
+        expression: artifact.publishState != "committed"
         action: deny # allow | deny | require-approval
-        severity: medium
-        message: ":latest tags are not admitted"
+        severity: high
+        message: only committed artifacts are admitted
 ```
 
+Expressions are CEL over the lite built-in environment, which declares
+only `request`, `artifact`, `quota`, and `now` (plus the `wp.*`
+functions such as `wp.signatureVerified()`). Referencing any other
+identifier is a compile error: `policy.NewEngine` exits at startup and
+the pod crash-loops, so validate packs against that environment rather
+than a generic CEL setup.
+
 ```yaml
-# Existing ConfigMap (must carry a packs.json key):
+# Existing ConfigMap in the RELEASE NAMESPACE (must carry a packs.json key):
 policyPacksConfigMap: my-gate-packs
 ```
 
@@ -86,9 +93,11 @@ Inline and existing-ConfigMap sources mount at
 `checksum/policy-packs` annotation on the pod template rolls the pod when
 the packs change: for inline packs it hashes the rendered JSON; for an
 existing ConfigMap it hashes the live data via the cluster `lookup`
-(empty under `helm template`/`lint`, which yields a stable hash). Because
-the rendered ConfigMap name is fixed (`gate-packs`), run one Gate release
-per namespace when using inline packs.
+(empty under `helm template`/`lint`, which yields a stable hash). The
+referenced ConfigMap must live in the **release namespace** — both the
+`lookup` and the volume reference resolve there, not in the chart's own
+namespace. Because the rendered ConfigMap name is fixed (`gate-packs`),
+run one Gate release per namespace when using inline packs.
 
 ## Values
 
