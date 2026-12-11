@@ -1,0 +1,15 @@
+{{- /* Inline policy packs. Rendered only when policyPacks is set; the
+Deployment mounts this ConfigMap at /etc/weftplane-gate/policies and
+points GATE_POLICIES_FILE at packs.json. The pod-template checksum
+annotation rolls the pod when the packs change. Name is fixed
+(gate-packs) per the chart contract — one Gate release per namespace. */}}
+{{- if .Values.policyPacks }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gate-packs
+  labels:
+    {{- include "weftplane-gate.labels" . | nindent 4 }}
+data:
+  packs.json: {{ include "weftplane-gate.policyPacksJSON" . | quote }}
+{{- end }}

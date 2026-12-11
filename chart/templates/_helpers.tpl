@@ -19,3 +19,29 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 app.kubernetes.io/name: {{ .Chart.Name }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
+
+{{- /* The policy-packs JSON rendered into the gate-packs ConfigMap (and
+hashed for the rollout checksum). policyPacks may be a YAML list
+([{name,mode,rules}]), the {"packs":[...]} envelope, or a raw JSON
+string — a string is emitted verbatim so callers can supply their own
+exact JSON; structured values are encoded with toJson. */}}
+{{- define "weftplane-gate.policyPacksJSON" -}}
+{{- if kindIs "string" .Values.policyPacks -}}
+{{- .Values.policyPacks -}}
+{{- else -}}
+{{- toJson .Values.policyPacks -}}
+{{- end -}}
+{{- end }}
+
+{{- /* Exactly one policy source may be set: inline packs (rendered
+ConfigMap), an existing ConfigMap, or an external file path. Ambiguity
+is an install-time error rather than a silent precedence rule. */}}
+{{- define "weftplane-gate.validatePolicySources" -}}
+{{- $sources := list -}}
+{{- if .Values.policyPacks }}{{ $sources = append $sources "policyPacks" }}{{ end -}}
+{{- if .Values.policyPacksConfigMap }}{{ $sources = append $sources "policyPacksConfigMap" }}{{ end -}}
+{{- if .Values.policyPacksFile }}{{ $sources = append $sources "policyPacksFile" }}{{ end -}}
+{{- if gt (len $sources) 1 -}}
+{{- fail (printf "weftplane-gate: policyPacks, policyPacksConfigMap, and policyPacksFile are mutually exclusive; set exactly one (got %s)" (join ", " $sources)) -}}
+{{- end -}}
+{{- end }}
