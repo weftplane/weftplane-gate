@@ -53,8 +53,29 @@ policyClients: "sa/gateway"
 # any release name/namespace. Override only if the pod SA differs.
 gateServiceAccount: ""
 
-# Policy packs (JSON, [{"name","mode","rules":[...]}]). Absent: the
-# baseline invariants + default-deny enforce.
+# Policy packs (JSON, [{"name","mode","rules":[...]}], or the
+# {"packs":[...]} envelope; mode is "hard" or "audit"). Absent: the
+# baseline invariants + default-deny enforce. Exactly ONE of the three
+# sources below may be set; setting two or more fails the render with a
+# clear message.
+#
+# Inline packs (unset by default): a YAML list/map is encoded to JSON and
+# rendered into the gate-packs ConfigMap (key packs.json), mounted at
+# /etc/weftplane-gate/policies with GATE_POLICIES_FILE pointing at
+# packs.json. A raw JSON string is emitted verbatim. A checksum annotation
+# on the pod template rolls the Deployment when the packs change. The key
+# is intentionally absent here (not defaulted to []/{}) so Helm's values
+# coalescing accepts every shape — list, map envelope, or JSON string —
+# without a type-mismatch warning.
+# Reference an existing ConfigMap (in the release namespace) instead of
+# rendering one. It must carry a packs.json key; it is mounted at the same
+# path with the same env. The pod template hashes the ConfigMap's live
+# data via the cluster lookup, so edits roll the pod (under helm
+# template/lint the lookup is empty and the hash is stable).
+policyPacksConfigMap: ""
+# External path to policy-packs JSON, for installs that mount the file
+# themselves (the chart renders no volume for it). Mutually exclusive with
+# the two sources above.
 policyPacksFile: ""
 
 # Trust material (PEM files, secret volumes) and the OCI backend for

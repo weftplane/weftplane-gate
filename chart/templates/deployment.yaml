@@ -1,3 +1,4 @@
+{{- include "weftplane-gate.validatePolicySources" . -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -13,6 +14,17 @@ spec:
     metadata:
       labels:
         {{- include "weftplane-gate.selectorLabels" . | nindent 8 }}
+      {{- if .Values.policyPacks }}
+      annotations:
+        checksum/policy-packs: {{ include "weftplane-gate.policyPacksJSON" . | sha256sum }}
+      {{- else if .Values.policyPacksConfigMap }}
+      {{- /* The chart cannot render an existing ConfigMap; hash its live
+      data via the cluster lookup so an edit to the referenced ConfigMap
+      rolls the pod. lookup returns empty under helm template/lint, which
+      yields a stable hash and no spurious diff. */}}
+      annotations:
+        checksum/policy-packs: {{ (lookup "v1" "ConfigMap" .Release.Namespace .Values.policyPacksConfigMap).data | toJson | sha256sum }}
+      {{- end }}
     spec:
       {{- if or .Values.conditionWriter.enabled .Values.namespaceClass.enabled }}
       {{- /* SHA-4 ruling: automount is acceptable for the gate pod — the
@@ -46,7 +58,10 @@ spec:
               value: {{ .Values.admissionPort | quote }}
             - name: GATE_SERVICE_ACCOUNT
               value: {{ .Values.gateServiceAccount | default (printf "system:serviceaccount:%s:%s" .Release.Namespace (include "weftplane-gate.fullname" .)) | quote }}
-            {{- if .Values.policyPacksFile }}
+            {{- if or .Values.policyPacks .Values.policyPacksConfigMap }}
+            - name: GATE_POLICIES_FILE
+              value: /etc/weftplane-gate/policies/packs.json
+            {{- else if .Values.policyPacksFile }}
             - name: GATE_POLICIES_FILE
               value: {{ .Values.policyPacksFile | quote }}
             {{- end }}
@@ -165,6 +180,11 @@ spec:
               mountPath: /etc/weftplane-gate/core-ca
               readOnly: true
             {{- end }}
+            {{- if or .Values.policyPacks .Values.policyPacksConfigMap }}
+            - name: policy-packs
+              mountPath: /etc/weftplane-gate/policies
+              readOnly: true
+            {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -193,4 +213,13 @@ spec:
         - name: core-ca
           secret:
             secretName: {{ .Values.core.tls.clientCASecret }}
+        {{- end }}
+        {{- if .Values.policyPacks }}
+        - name: policy-packs
+          configMap:
+            name: gate-packs
+        {{- else if .Values.policyPacksConfigMap }}
+        - name: policy-packs
+          configMap:
+            name: {{ .Values.policyPacksConfigMap }}
         {{- end }}

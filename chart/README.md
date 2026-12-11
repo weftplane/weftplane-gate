@@ -50,6 +50,46 @@ openssl req -new -x509 -key key.pem -sha256 -days 3650 \
 `-param_enc explicit` — Go's `crypto/x509` rejects explicit-curve EC
 keys; the named-curve form above is the one it parses.
 
+## Policy packs
+
+The gate loads its policy packs once at startup from
+`GATE_POLICIES_FILE`. The chart offers exactly one source at a time;
+setting more than one fails the render with a clear message rather than
+silently picking a winner.
+
+```yaml
+# Inline — rendered into the gate-packs ConfigMap and mounted for you:
+policyPacks:
+  - name: baseline
+    mode: hard # hard gates admission; audit records would_decision only
+    rules:
+      - id: gate.example.deny-latest
+        expression: image.tag == "latest"
+        action: deny # allow | deny | require-approval
+        severity: medium
+        message: ":latest tags are not admitted"
+```
+
+```yaml
+# Existing ConfigMap (must carry a packs.json key):
+policyPacksConfigMap: my-gate-packs
+```
+
+```yaml
+# External file path — you provide the volume/mount:
+policyPacksFile: /etc/weftplane-gate/policies/packs.json
+```
+
+Inline and existing-ConfigMap sources mount at
+`/etc/weftplane-gate/policies` (read-only) with
+`GATE_POLICIES_FILE=/etc/weftplane-gate/policies/packs.json`. A
+`checksum/policy-packs` annotation on the pod template rolls the pod when
+the packs change: for inline packs it hashes the rendered JSON; for an
+existing ConfigMap it hashes the live data via the cluster `lookup`
+(empty under `helm template`/`lint`, which yields a stable hash). Because
+the rendered ConfigMap name is fixed (`gate-packs`), run one Gate release
+per namespace when using inline packs.
+
 ## Values
 
 | Key | Default | Description |
@@ -70,7 +110,9 @@ keys; the named-curve form above is the one it parses.
 | `networkPolicy.registryPodPorts` | `[5000, 8080]` | Registry **pod** ports (policies match post-DNAT, so ClusterIP calls surface the backing pod's port, not 443) — a missing port makes `Record()` fail-closed-deny |
 | `networkPolicy.apiserverPodPorts` | `[6443]` | kube-apiserver pod port — the default/kubernetes endpoint surfaces `nodeIP:6443` after DNAT; without it the namespace-class source and condition writer blackhole |
 | `gateServiceAccount` | `""` (computed) | Gate's own SA identity string (self-write short-circuit, §5.1). Empty = computed as `system:serviceaccount:<release namespace>:<fullname>` — the exact subject of the pod's `serviceAccountName` — so the pin matches **any** release name and namespace. Override only if you rename the SA out-of-band |
-| `policyPacksFile` | `""` | Path to policy-packs JSON. **Env-only today**: the chart creates no ConfigMap or volume mount for it and the container runs with a read-only root filesystem, so the knob has no effect until you add a ConfigMap + volume yourself (or bake the packs into a custom image). Absent: the baseline invariants + default-deny enforce |
+| `policyPacks` | unset | Inline policy packs: a YAML list (`[{name,mode,rules}]`) or the `{"packs":[...]}` envelope, or a raw JSON string (emitted verbatim). Rendered into the `gate-packs` ConfigMap (key `packs.json`), mounted at `/etc/weftplane-gate/policies` with `GATE_POLICIES_FILE=/etc/weftplane-gate/policies/packs.json`; a checksum annotation rolls the pod when the packs change. Mutually exclusive with the two sources below |
+| `policyPacksConfigMap` | `""` | Name of an existing ConfigMap (release namespace) carrying `packs.json`, used instead of rendering one. Same mount and env; the pod template hashes the ConfigMap's live data via the cluster lookup so edits roll the pod (empty under `helm template`/`lint`) |
+| `policyPacksFile` | `""` | External path to policy-packs JSON, for installs that mount the file themselves (the chart renders no volume for it). Mutually exclusive with the two sources above. Absent: the baseline invariants + default-deny enforce |
 | `policyClients` | `"sa/gateway"` | Comma-separated caller identities allowed to Get compiled policy documents over mTLS (byte-exact principal format; mounts only with `tls.clientCAKey` set) |
 | `registry.url` | `""` | **REQUIRED for admission to allow**: Registry C2 records URL — the publish-state-at-admission source. Unset ⇒ every admission denies fail-closed on the record input |
 | `core.url` | `""` | **REQUIRED for identity mapping + quota**: Core internal API (`:9443`, mTLS ConnectRPC). Unset ⇒ those inputs deny fail-closed |
