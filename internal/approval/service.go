@@ -278,35 +278,67 @@ func (s *Service) Observe(req RequireRequest) (Approval, []Approval, error) {
 		return Approval{}, nil, errors.New("approval: expiry outside the bounded 1h-7d window (invariant 3)")
 	}
 	now := s.now()
-	pendings, err := s.Store.BySubject(req.SubjectKind, req.SubjectNS, req.SubjectName)
+	existing, err := s.Store.BySubject(req.SubjectKind, req.SubjectNS, req.SubjectName)
 	if err != nil {
 		return Approval{}, nil, unavailable(err)
 	}
 	var voided []Approval
-	for _, a := range pendings {
-		if a.Status != StatusPending {
+	var resolved *Approval
+	for i := range existing {
+		a := existing[i]
+		if a.ChangeDigest != req.ChangeDigest {
+			if a.Status != StatusPending {
+				continue
+			}
+			// The void is a compare-and-swap: a decide racing the
+			// re-evaluation wins, and the stale approval stays as it resolved.
+			updated, flipped, err := s.Store.VoidPending(a.ID, "superseded by a newer generation")
+			if err != nil {
+				return Approval{}, nil, unavailable(err)
+			}
+			if !flipped {
+				continue
+			}
+			// The audited void carries the POST-void state, not the stale
+			// pre-void copy the subject scan returned.
+			voided = append(voided, updated)
 			continue
 		}
-		if a.ChangeDigest == req.ChangeDigest {
-			// Same generation: reuse, refreshing nothing — the window
-			// stays the one the rule declared (a moved expiry is a
-			// policy change that re-evaluates anyway). First-binder-wins
-			// (contract-accepted): the reused approval keeps its original
-			// DecisionID even as each admission decision mints its own id.
-			return a, nil, nil
-		}
-		// The void is a compare-and-swap: a decide racing the
-		// re-evaluation wins, and the stale approval stays as it resolved.
-		updated, flipped, err := s.Store.VoidPending(a.ID, "superseded by a newer generation")
-		if err != nil {
-			return Approval{}, nil, unavailable(err)
-		}
-		if !flipped {
+		if a.Status == StatusPending {
+			if a.ApprovalsRequired == required && sameApprovers(a.RequiredApprovers, req.Approvers) {
+				// Same generation: reuse, refreshing nothing — the window
+				// stays the one the rule declared (a moved expiry is a
+				// policy change that re-evaluates anyway). First-binder-wins
+				// (contract-accepted): the reused approval keeps its original
+				// DecisionID even as each admission decision mints its own id.
+				return a, voided, nil
+			}
+			// A re-shaped window on the same bytes supersedes the stale
+			// pending: the old approver set must not decide the new rule.
+			updated, flipped, err := s.Store.VoidPending(a.ID, "superseded by a re-shaped approval window")
+			if err != nil {
+				return Approval{}, nil, unavailable(err)
+			}
+			if flipped {
+				voided = append(voided, updated)
+			}
 			continue
 		}
-		// The audited void carries the POST-void state, not the stale
-		// pre-void copy the subject scan returned.
-		voided = append(voided, updated)
+		// Same generation, already resolved: the change was decided. Reuse
+		// the resolution instead of opening a fresh window — an approved
+		// change stays approved for these exact bytes (the operator's own
+		// metadata writes re-enter admission at the same digest), and a
+		// denied or expired one stays decided (the remedy is a new
+		// generation, not approver shopping).
+		if a.ApprovalsRequired == required && sameApprovers(a.RequiredApprovers, req.Approvers) {
+			if resolved == nil || resolvedAt(a).After(resolvedAt(*resolved)) {
+				cp := a
+				resolved = &cp
+			}
+		}
+	}
+	if resolved != nil {
+		return *resolved, voided, nil
 	}
 	a, err := s.Store.Create(&Approval{
 		DecisionID:        req.DecisionID,
@@ -326,6 +358,33 @@ func (s *Service) Observe(req RequireRequest) (Approval, []Approval, error) {
 		return Approval{}, nil, unavailable(err)
 	}
 	return *a, voided, nil
+}
+
+// sameApprovers reports whether two approver sets are equal regardless of
+// order — a re-evaluation must not treat a reordered rule as a new window.
+func sameApprovers(a, b []ApproverRef) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	seen := make(map[ApproverRef]int, len(a))
+	for _, r := range a {
+		seen[r]++
+	}
+	for _, r := range b {
+		if seen[r] == 0 {
+			return false
+		}
+		seen[r]--
+	}
+	return true
+}
+
+// resolvedAt orders resolved approvals for reuse: the latest decision wins.
+func resolvedAt(a Approval) time.Time {
+	if a.DecidedAt != nil {
+		return *a.DecidedAt
+	}
+	return a.CreatedAt
 }
 
 func distinctApprovers(ds []DecisionRecord) int {
