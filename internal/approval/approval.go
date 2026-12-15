@@ -119,9 +119,14 @@ func (s *Store) Create(a *Approval) (*Approval, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, existing := range s.byID {
+		// Dedupe only a window the caller would have reused: a pending row
+		// under a re-shaped window (different quorum or approver set) must
+		// not be bound by a caller expecting the new rule's approvers.
 		if existing.Status == StatusPending &&
 			existing.SubjectKind == a.SubjectKind && existing.SubjectNS == a.SubjectNS &&
-			existing.SubjectName == a.SubjectName && existing.ChangeDigest == a.ChangeDigest {
+			existing.SubjectName == a.SubjectName && existing.ChangeDigest == a.ChangeDigest &&
+			existing.ApprovalsRequired == a.ApprovalsRequired &&
+			sameApprovers(existing.RequiredApprovers, a.RequiredApprovers) {
 			e := *existing
 			return &e, nil
 		}

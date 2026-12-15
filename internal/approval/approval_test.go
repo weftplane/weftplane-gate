@@ -393,6 +393,53 @@ func TestObserveReshapedWindowSupersedesPending(t *testing.T) {
 	}
 }
 
+func TestObserveVoidSameDigestOpensNewWindow(t *testing.T) {
+	now := time.Now()
+	svc, _ := testService(t, now)
+	req := RequireRequest{
+		DecisionID: "d1", ChangeDigest: digest, SubjectKind: "AgentRelease",
+		SubjectNS: "ai-agents", SubjectName: "sre-assistant-prod", RequestedBy: author,
+		Approvers: []ApproverRef{{Type: "group", ID: "team-sre"}},
+	}
+	a1, _, err := svc.Observe(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.Store.VoidPending(a1.ID, "superseded"); err != nil {
+		t.Fatal(err)
+	}
+	a2, voided, err := svc.Observe(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a2.ID == a1.ID || a2.Status != StatusPending || len(voided) != 0 {
+		t.Fatalf("a void row is not a decision; the current rule needs a fresh window, got %+v voided %v", a2, voided)
+	}
+}
+
+func TestCreateDedupeRespectsApproverShape(t *testing.T) {
+	st := NewStore()
+	a1, err := st.Create(&Approval{
+		SubjectKind: "AgentRelease", SubjectNS: "ns", SubjectName: "n",
+		ChangeDigest: digest, ApprovalsRequired: 1,
+		RequiredApprovers: []ApproverRef{{Type: "group", ID: "g1"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a2, err := st.Create(&Approval{
+		SubjectKind: "AgentRelease", SubjectNS: "ns", SubjectName: "n",
+		ChangeDigest: digest, ApprovalsRequired: 1,
+		RequiredApprovers: []ApproverRef{{Type: "group", ID: "g2"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a2.ID == a1.ID {
+		t.Fatal("create dedupe bound a row under a different approver set")
+	}
+}
+
 func TestObserveRefusesUnbindable(t *testing.T) {
 	svc := &Service{Store: NewStore()}
 	if _, _, err := svc.Observe(RequireRequest{SubjectKind: "AgentRelease", SubjectName: "x", Approvers: []ApproverRef{{Type: "user", ID: "u"}}}); err == nil {

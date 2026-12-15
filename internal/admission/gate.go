@@ -988,6 +988,11 @@ func (g *Gate) bindApproval(ev *Evaluation, res *policy.Result, decisionID strin
 			if g.Conditions != nil {
 				g.Conditions.ExpiredAsync(ev.Kind, ev.Subject.Namespace, ev.Subject.Name, a.ID, res.RuleIDs)
 			}
+		default:
+			// Any other status (void, or a future state) carries no
+			// decision to bind: fail closed rather than ALLOW without a
+			// condition.
+			return "", fmt.Errorf("approval %s has status %s; no decision to bind", a.ID, a.Status)
 		}
 		return a.ID, nil
 	}

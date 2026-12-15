@@ -324,6 +324,11 @@ func (s *Service) Observe(req RequireRequest) (Approval, []Approval, error) {
 			}
 			continue
 		}
+		// A void row is not a decision: it was superseded, and the current
+		// rule must get a fresh window over these bytes.
+		if a.Status == StatusVoid {
+			continue
+		}
 		// Same generation, already resolved: the change was decided. Reuse
 		// the resolution instead of opening a fresh window — an approved
 		// change stays approved for these exact bytes (the operator's own
@@ -331,7 +336,12 @@ func (s *Service) Observe(req RequireRequest) (Approval, []Approval, error) {
 		// denied or expired one stays decided (the remedy is a new
 		// generation, not approver shopping).
 		if a.ApprovalsRequired == required && sameApprovers(a.RequiredApprovers, req.Approvers) {
-			if resolved == nil || resolvedAt(a).After(resolvedAt(*resolved)) {
+			// Latest decision wins; a timestamp tie breaks on ID so the
+			// unordered subject scan is deterministic.
+			if resolved == nil {
+				cp := a
+				resolved = &cp
+			} else if t, rt := resolvedAt(a), resolvedAt(*resolved); t.After(rt) || (t.Equal(rt) && a.ID > resolved.ID) {
 				cp := a
 				resolved = &cp
 			}
