@@ -3,6 +3,38 @@
 Policy enforcement: admission webhook, cosign verification, approval
 workflow, and runtime-policy distribution.
 
+## v1.0.6 (2026-12-16)
+
+### Fixed
+
+- **Approval reuse for a decided generation.** A require-approval
+  re-evaluation of the same spec bytes previously opened a fresh pending
+  approval even when that exact change was already approved, denied, or
+  expired — the operator's own metadata writes (the digest-set annotation)
+  re-enter admission at the same spec digest, so every approved deploy
+  parked a new approval and waited for another human decision. `Observe`
+  now reuses the resolved approval for the same (subject, change digest,
+  approver set, quorum): an approved change stays approved, a denied or
+  expired one stays decided (the remedy is a new generation, not a fresh
+  window over identical bytes). A pending approval whose window was
+  re-shaped by a policy change is superseded instead of reused.
+- The admission path stamps the satisfied condition for the reused
+  approval (guarded by the live-spec digest check) and records the reuse
+  with `reason=approved`; it no longer emits a duplicate
+  `approval.requested` event for an already-decided generation.
+
+## v1.0.5 (2026-12-12)
+
+### Added
+
+- **Chart: policy packs from values or an existing ConfigMap.** The chart
+  can render `policies/packs.json` inline from `policyPacks` values, or
+  mount an operator-managed ConfigMap via `existingPolicyPackConfigMap`;
+  the CEL example and namespace note in the chart README were corrected.
+
+Install: `helm pull oci://ghcr.io/weftplane/weftplane-gate --version 1.0.6`
+(image tag `v1.0.6`).
+
 ## v1.0.4 (2026-12-10)
 
 ### Fixed

@@ -960,6 +960,42 @@ func (g *Gate) bindApproval(ev *Evaluation, res *policy.Result, decisionID strin
 			return "", err
 		}
 	}
+	if approval.Satisfied(a) {
+		// Same-generation reuse: these exact spec bytes were already
+		// approved. Re-stamp the satisfied flip (the writer re-verifies the
+		// live spec against the bind digest) and record the reuse — no new
+		// approval window and no approval.requested event.
+		if err := g.recordApprovalEvent(a, "", audit.DecisionRequireApproval, audit.ReasonApproved,
+			map[string]any{"boundDecisionId": decisionID, "changeDigest": changeDigest}); err != nil {
+			return "", err
+		}
+		if g.Conditions != nil {
+			g.Conditions.SatisfiedAsync(ev.Kind, ev.Subject.Namespace, ev.Subject.Name, changeDigest, a.ID, res.RuleIDs)
+		}
+		return a.ID, nil
+	}
+	if a.Status != approval.StatusPending {
+		// A denied or expired generation stays decided: the write is still
+		// admitted (park posture) but the condition keeps the operator from
+		// rendering. The remedy is a new generation, never a fresh window
+		// over the same bytes.
+		switch a.Status {
+		case approval.StatusDenied:
+			if g.Conditions != nil {
+				g.Conditions.DeniedAsync(ev.Kind, ev.Subject.Namespace, ev.Subject.Name, a.ID, res.RuleIDs)
+			}
+		case approval.StatusExpired:
+			if g.Conditions != nil {
+				g.Conditions.ExpiredAsync(ev.Kind, ev.Subject.Namespace, ev.Subject.Name, a.ID, res.RuleIDs)
+			}
+		default:
+			// Any other status (void, or a future state) carries no
+			// decision to bind: fail closed rather than ALLOW without a
+			// condition.
+			return "", fmt.Errorf("approval %s has status %s; no decision to bind", a.ID, a.Status)
+		}
+		return a.ID, nil
+	}
 	if err := g.recordApprovalEvent(a, "", audit.DecisionRequireApproval, audit.ReasonApprovalPending,
 		map[string]any{"boundDecisionId": decisionID, "changeDigest": changeDigest}); err != nil {
 		return "", err

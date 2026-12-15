@@ -292,6 +292,154 @@ func TestObserveSupersedesMovedGeneration(t *testing.T) {
 	}
 }
 
+func TestObserveReusesApprovedSameGeneration(t *testing.T) {
+	now := time.Now()
+	svc, _ := testService(t, now)
+	req := RequireRequest{
+		DecisionID: "d1", ChangeDigest: digest, SubjectKind: "AgentRelease",
+		SubjectNS: "ai-agents", SubjectName: "sre-assistant-prod", RequestedBy: author,
+		Approvers: []ApproverRef{{Type: "group", ID: "team-sre"}},
+	}
+	a, _, err := svc.Observe(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	approved, err := svc.Decide(a.ID, humanOK, digest, DecisionApprove, "")
+	if err != nil {
+		t.Fatalf("decide: %v", err)
+	}
+	again, voided, err := svc.Observe(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.ID != approved.ID || again.Status != StatusApproved || len(voided) != 0 {
+		t.Fatalf("approved generation must be reused, got %+v voided %v", again, voided)
+	}
+	if !Satisfied(again) {
+		t.Fatal("reused approved approval must satisfy the re-evaluation")
+	}
+}
+
+func TestObserveKeepsDeniedSameGeneration(t *testing.T) {
+	now := time.Now()
+	svc, _ := testService(t, now)
+	req := RequireRequest{
+		DecisionID: "d1", ChangeDigest: digest, SubjectKind: "AgentRelease",
+		SubjectNS: "ai-agents", SubjectName: "sre-assistant-prod", RequestedBy: author,
+		Approvers: []ApproverRef{{Type: "group", ID: "team-sre"}},
+	}
+	a, _, err := svc.Observe(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	denied, err := svc.Decide(a.ID, humanOK, digest, DecisionDeny, "not this change")
+	if err != nil {
+		t.Fatalf("decide: %v", err)
+	}
+	again, voided, err := svc.Observe(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.ID != denied.ID || again.Status != StatusDenied || len(voided) != 0 {
+		t.Fatalf("denied generation must stay decided, got %+v voided %v", again, voided)
+	}
+}
+
+func TestObserveKeepsExpiredSameGeneration(t *testing.T) {
+	now := time.Now()
+	svc, _ := testService(t, now)
+	req := RequireRequest{
+		DecisionID: "d1", ChangeDigest: digest, SubjectKind: "AgentRelease",
+		SubjectNS: "ai-agents", SubjectName: "sre-assistant-prod", RequestedBy: author,
+		Approvers: []ApproverRef{{Type: "group", ID: "team-sre"}},
+	}
+	a, _, err := svc.Observe(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expired, flipped, err := svc.Store.ExpirePending(a.ID, now.Add(25*time.Hour))
+	if err != nil || !flipped {
+		t.Fatalf("expire: flipped=%v err=%v", flipped, err)
+	}
+	again, voided, err := svc.Observe(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.ID != expired.ID || again.Status != StatusExpired || len(voided) != 0 {
+		t.Fatalf("expired generation must not reopen a window, got %+v voided %v", again, voided)
+	}
+}
+
+func TestObserveReshapedWindowSupersedesPending(t *testing.T) {
+	svc := &Service{Store: NewStore(), Now: func() time.Time { return time.Now() }}
+	req := RequireRequest{
+		DecisionID: "d1", ChangeDigest: digest, SubjectKind: "AgentRelease",
+		SubjectNS: "ai-agents", SubjectName: "one", RequestedBy: author,
+		Approvers: []ApproverRef{{Type: "group", ID: "team-sre"}},
+	}
+	a1, _, err := svc.Observe(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reshaped := req
+	reshaped.DecisionID = "d2"
+	reshaped.Approvers = []ApproverRef{{Type: "group", ID: "team-security"}}
+	a2, voided, err := svc.Observe(reshaped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a2.ID == a1.ID || len(voided) != 1 || voided[0].ID != a1.ID {
+		t.Fatalf("re-shaped window must supersede the stale pending, got %+v voided %v", a2, voided)
+	}
+}
+
+func TestObserveVoidSameDigestOpensNewWindow(t *testing.T) {
+	now := time.Now()
+	svc, _ := testService(t, now)
+	req := RequireRequest{
+		DecisionID: "d1", ChangeDigest: digest, SubjectKind: "AgentRelease",
+		SubjectNS: "ai-agents", SubjectName: "sre-assistant-prod", RequestedBy: author,
+		Approvers: []ApproverRef{{Type: "group", ID: "team-sre"}},
+	}
+	a1, _, err := svc.Observe(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.Store.VoidPending(a1.ID, "superseded"); err != nil {
+		t.Fatal(err)
+	}
+	a2, voided, err := svc.Observe(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a2.ID == a1.ID || a2.Status != StatusPending || len(voided) != 0 {
+		t.Fatalf("a void row is not a decision; the current rule needs a fresh window, got %+v voided %v", a2, voided)
+	}
+}
+
+func TestCreateDedupeRespectsApproverShape(t *testing.T) {
+	st := NewStore()
+	a1, err := st.Create(&Approval{
+		SubjectKind: "AgentRelease", SubjectNS: "ns", SubjectName: "n",
+		ChangeDigest: digest, ApprovalsRequired: 1,
+		RequiredApprovers: []ApproverRef{{Type: "group", ID: "g1"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a2, err := st.Create(&Approval{
+		SubjectKind: "AgentRelease", SubjectNS: "ns", SubjectName: "n",
+		ChangeDigest: digest, ApprovalsRequired: 1,
+		RequiredApprovers: []ApproverRef{{Type: "group", ID: "g2"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a2.ID == a1.ID {
+		t.Fatal("create dedupe bound a row under a different approver set")
+	}
+}
+
 func TestObserveRefusesUnbindable(t *testing.T) {
 	svc := &Service{Store: NewStore()}
 	if _, _, err := svc.Observe(RequireRequest{SubjectKind: "AgentRelease", SubjectName: "x", Approvers: []ApproverRef{{Type: "user", ID: "u"}}}); err == nil {

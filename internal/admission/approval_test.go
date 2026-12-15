@@ -668,6 +668,49 @@ func TestRequireApprovalReevalReuses(t *testing.T) {
 	}
 }
 
+// TestRequireApprovalReusesApprovedGeneration pins the same-generation
+// reuse for a decided approval: the operator's own metadata writes re-enter
+// admission at the same spec digest, so an approved change must not open a
+// fresh window (nor re-park the release).
+func TestRequireApprovalReusesApprovedGeneration(t *testing.T) {
+	g, store, svc := approvalBindingGate(t)
+	svc.Identity = func(string) (bool, []string, error) { return true, nil, nil }
+	svc.Eligibility = func(string, []approval.ApproverRef) (bool, []string, error) { return true, nil, nil }
+	if _, err := g.Admit(context.Background(), bindEval(nil)); err != nil {
+		t.Fatal(err)
+	}
+	list, _ := svc.Store.List()
+	if len(list) != 1 {
+		t.Fatalf("want one bound approval, got %d", len(list))
+	}
+	approved, err := svc.Decide(list[0].ID, "0192approver", list[0].ChangeDigest, approval.DecisionApprove, "")
+	if err != nil {
+		t.Fatalf("decide: %v", err)
+	}
+	v, err := g.Admit(context.Background(), bindEval(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.Decision != audit.DecisionRequireApproval {
+		t.Fatalf("policy verdict stays require-approval, got %+v", v)
+	}
+	got, _ := svc.Store.List()
+	if len(got) != 1 || got[0].Status != approval.StatusApproved {
+		t.Fatalf("approved generation must be reused, got %+v", got)
+	}
+	d, err := store.ByID(v.DecisionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ev map[string]any
+	if err := json.Unmarshal(d.Evidence, &ev); err != nil {
+		t.Fatal(err)
+	}
+	if ev["approvalId"] != approved.ID {
+		t.Fatalf("decision evidence must name the reused approval: %v", ev["approvalId"])
+	}
+}
+
 // TestRequireApprovalWebhookAllows pins the park posture at the
 // wire: the enforcing require-approval review is ALLOWED (the pause is the
 // §6.4 condition, not a deny), with the binding and the require-approval
