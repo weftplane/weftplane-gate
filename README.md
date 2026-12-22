@@ -2,43 +2,48 @@
 
 The policy decision point of the [Weftplane](https://github.com/weftplane/weftplane)
 platform: fail-closed admission for `agents.weftplane.io` resources, Gate-local
-signature verification, the policy rule DSL (versioned CEL built-ins; Rego
-bundles are specified in the design and planned), and the hash-chained
-decision/audit chain.
+signature verification, CEL policy packs and baseline invariants, the approval
+workflow, runtime-policy compilation, and the hash-chained decision/audit chain.
 
 Part of the [Weftplane](https://github.com/weftplane/weftplane) platform.
 
-## Status
+## What it does
 
-**v1.0.1.** Implemented per [docs/design-gate.md](docs/design-gate.md):
-
-- **Decision records + audit chain** (`internal/audit`) — §4.1 rows, §4.2
-  write-ahead hash chain (`entry_hash = sha256(prev ‖ canonical payload)`,
-  completion excluded), canonical-JSON evidence, chain verifier.
+- **Admission** (`POST /admission`) — validating webhook for
+  `agents.weftplane.io` (`agentreleases`, `agentdefinitions`, `mcpartifacts`;
+  `failurePolicy: Fail`). Denies fail-closed on unavailable inputs or
+  audit-write failure, honors `request.dryRun`, bounds input resolution with a
+  shared 8 s budget, and short-circuits Gate's own condition/annotation writes.
 - **Gate-local signature verification** (`internal/verify`) — cosign bundle
-  v0.3 via referrer tags, DSSE (ed25519/ECDSA/RSA), RFC 9162 inclusion
-  proofs + Rekor checkpoints, bundled roots, digest re-hashing, and the
-  §5.8 config-media-type check. Trust anchors and execution are Gate's own;
-  Registry `cosign_status` is evidence only.
-- **CEL policy set** (`internal/policy`) — the eight §5.3 built-ins, the
-  eight baseline invariants (non-disableable), the §5.2 combinator
-  (deny > require-approval > allow > default-deny), 100 ms rule timeouts,
-  4 KiB / cost-budgeted expressions, audit-mode `would_decision`.
-- **Admission surface** (`internal/admission`) — `POST /admission` webhook
-  (deploy-admission, binding), `POST /v1/eval` advisory eval API
-  (publish/promotion/deploy-precheck/fleet-preflight), decision/audit reads
-  (`GET /v1/audit/tail`, `/v1/audit/verify`), write-ahead decision
-  recording (audit-write failure ⇒ deny `fail-closed-audit`), self-write
-  short-circuit (§5.1).
-- **Approval workflow** (`internal/approval`) — the §5.6 approval service:
-  decision + change-digest binding, author self-approval refusal, expiry
-  auto-deny, Postgres-backed store.
-- **Runtime-policy compilation** (`internal/runtimepolicy`) — per-agent
-  runtime policy documents (§5.9) for the Gateway.
-- **Core and Registry clients** — mTLS ConnectRPC identity/quota clients to
-  Core and direct Registry C2 record reads (publish state, verification
-  metadata), cached with fail-closed staleness bounds; the in-process stubs
-  remain as test fixtures.
+  v0.3 via referrer tags, DSSE, RFC 9162 inclusion proofs + Rekor checkpoints,
+  bundled roots, digest re-hashing, config media-type check, and SAN identity
+  allowlist. Registry `cosign_status` is evidence only.
+- **CEL policy engine** (`internal/policy`) — versioned built-in set
+  (`gate.weftplane.io/v1`), non-disableable baseline invariants, hard/audit
+  packs, combinator precedence `deny > require-approval > allow >
+  default-deny`, 100 ms per-rule timeout, 4 KiB / cost-budgeted expressions,
+  and audit-mode `would_decision`.
+- **Eval and audit surfaces** — `POST /v1/eval` advisory eval API
+  (`publish`, `promotion`, `deploy-precheck`, `fleet-preflight`),
+  `GET /v1/audit/tail`, `GET /v1/audit/verify`, and the `GateService` /
+  `ApprovalService` / `RuntimePolicyService` ConnectRPC surfaces. Decisions are
+  write-ahead, hash-chained records with canonical-JSON evidence.
+- **Approval workflow** (`internal/approval`) — decision + change-digest
+  binding, approver-set/quorum eligibility, author self-approval refusal,
+  expiry auto-deny sweeper, and generation reuse: re-evaluating identical spec
+  bytes reuses the resolved approval (approved stays approved; denied or
+  expired stays decided; a pending window re-shaped by a policy change is
+  superseded).
+- **Condition writer** (`internal/kubecond`) — stamps `PolicyCompliant` (and
+  approval outcomes) on the matched operator CRs post-admission with digest
+  guards and scoped RBAC; optional cluster-scoped binding.
+- **Runtime policy** (`internal/runtimepolicy`) — compiles per-agent runtime
+  policy documents from the latest allow rows and serves them over mTLS to
+  allowlisted principals (`GATE_POLICY_CLIENTS`), with run-lease resolution
+  through SandboxRun CRs.
+- **Input clients** — mTLS ConnectRPC identity/quota clients to Core and direct
+  Registry C2 record reads, cached with fail-closed staleness bounds. Approval
+  transitions export as CloudEvents to Core when Core is configured.
 
 ## Documentation
 
@@ -50,13 +55,28 @@ Part of the [Weftplane](https://github.com/weftplane/weftplane) platform.
 go build ./... && go vet ./... && go test ./...
 ```
 
-Ports (§7.2): `9443` = admission webhook + eval API + decision reads (TLS
-via `WEFTPLANE_GATE_TLS_CERT`/`_KEY`; plaintext with a warning when unset),
-`8081` = ops (`/healthz`, `/readyz`; `PORT` overrides). Policy packs load
-from `GATE_POLICIES_FILE`; without them the baseline + default-deny still
-enforce. Verification roots come from `WEFTPLANE_GATE_KEYRING`/`_REKOR`/
-`_FULCIO` (PEM) and the backend from `WEFTPLANE_GATE_OCI_BACKEND`. Shutdown
-is graceful on SIGTERM/SIGINT.
+Ports (§7.2): `9443` (`ADMIT_PORT` overrides) serves the admission webhook
+`POST /admission`, the eval API, decision/audit reads, the ConnectRPC services,
+and liveness `GET /healthz`; `8081` (`PORT` overrides) serves ops
+(`/healthz`, `/readyz`). TLS material comes from
+`WEFTPLANE_GATE_TLS_CERT`/`_KEY` (both or neither; plaintext with a warning
+when unset). `WEFTPLANE_GATE_CLIENT_CA` enables client mTLS: the cert-less
+apiserver webhook always reaches `POST /admission`, while eval, audit,
+approvals, and ConnectRPC require a verified peer (without a client CA only
+the webhook and `/healthz` answer).
+
+Policy packs load once at startup from `GATE_POLICIES_FILE`; without them the
+baseline invariants plus default-deny still enforce. Verification roots come
+from `WEFTPLANE_GATE_KEYRING`/`_REKOR`/`_FULCIO` (PEM paths) and the OCI
+backend from `WEFTPLANE_GATE_OCI_BACKEND` (with optional
+`WEFTPLANE_GATE_OCI_USER`/`_PASSWORD`). `GATE_REGISTRY_URL` supplies Registry
+C2 records and `GATE_CORE_URL` the Core identity/quota API; unset, those
+inputs are unavailable and admissions deny fail-closed. `GATE_POSTGRES_URL`
+selects the durable Postgres approval/audit stores (absent = in-memory;
+configured but unreachable fails startup). The condition writer is enabled
+with `GATE_CONDITION_WRITER=on` (off by default in the binary; the chart
+enables it), and namespace-class resolution with `GATE_NAMESPACE_CLASS=on`.
+Shutdown is graceful on SIGTERM/SIGINT.
 
 ## License
 
