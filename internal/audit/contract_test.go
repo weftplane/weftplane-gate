@@ -53,12 +53,35 @@ func hexVal(c byte) byte {
 	panic("bad hex")
 }
 
+// acquirePGTestLock serializes every Postgres-backed test binary in the
+// module (approval, pgstore, audit) on one session advisory lock held on a
+// dedicated connection for the duration of the test, so concurrent DDL and
+// truncates cannot race across packages.
+func acquirePGTestLock(t *testing.T, dsn string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatalf("advisory lock connect: %v", err)
+	}
+	if _, err := conn.Exec(ctx, `select pg_advisory_lock(hashtext('weftplane_gate_pg_tests'))`); err != nil {
+		_ = conn.Close(context.Background())
+		t.Fatalf("advisory lock: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = conn.Exec(context.Background(), `select pg_advisory_unlock(hashtext('weftplane_gate_pg_tests'))`)
+		_ = conn.Close(context.Background())
+	})
+}
+
 func newPGAudit(t *testing.T) *pgaudit.Store {
 	t.Helper()
 	dsn := os.Getenv("GATE_TEST_PG_DSN")
 	if dsn == "" {
 		t.Skip("GATE_TEST_PG_DSN unset")
 	}
+	acquirePGTestLock(t, dsn)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	s, err := pgaudit.New(ctx, dsn)
@@ -91,6 +114,7 @@ func TestJSONBRoundTripNegativeZero(t *testing.T) {
 	if dsn == "" {
 		t.Skip("GATE_TEST_PG_DSN unset")
 	}
+	acquirePGTestLock(t, dsn)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	conn, err := pgx.Connect(ctx, dsn)
