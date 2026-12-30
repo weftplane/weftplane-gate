@@ -71,8 +71,11 @@ func newPGAudit(t *testing.T) *pgaudit.Store {
 		t.Fatalf("truncate connect: %v", err)
 	}
 	defer conn.Close(ctx)
-	if _, err := conn.Exec(ctx, `truncate gate.decisions`); err != nil {
+	if _, err := conn.Exec(ctx, `truncate gate.decisions, gate.audit_anchors restart identity`); err != nil {
 		t.Fatalf("truncate: %v", err)
+	}
+	if _, err := conn.Exec(ctx, `update gate.chain_state set pruned_length = 0, pruned_hash = null, pruned_at = null`); err != nil {
+		t.Fatalf("reset chain state: %v", err)
 	}
 	return s
 }

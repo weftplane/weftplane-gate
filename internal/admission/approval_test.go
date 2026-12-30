@@ -279,6 +279,46 @@ func TestDecidePeerBinding(t *testing.T) {
 	}
 }
 
+// TestDecideCorePeerForwardsActor pins the Core-proxy exception on decide:
+// Core (verified peer sa/core or its SPIFFE URI) authenticates the human and
+// forwards the principal; every other verified peer must still name itself.
+func TestDecideCorePeerForwardsActor(t *testing.T) {
+	for _, tc := range []struct{ peer, workspace string }{
+		{"sa/core", "ws-a"},
+		{"spiffe://weftplane/ns/weftplane/sa/core", "ws-b"},
+	} {
+		t.Run(tc.peer, func(t *testing.T) {
+			g, _ := seedApprovals(t, time.Now())
+			res, err := client0192(t, g).ListApprovals(context.Background(),
+				connect.NewRequest(&gatev1.ListApprovalsRequest{Workspace: tc.workspace}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			id := res.Msg.Approvals[0].Id
+			core := approvalClient(t, g, tc.peer)
+			got, err := core.DecideApproval(context.Background(), decideReq(id, "0192human", "approve", bindObjValue(t)))
+			if err != nil {
+				t.Fatalf("Core peer forwarded decide: %v", err)
+			}
+			if got.Msg.Status != "approved" || got.Msg.DecidedBy != "0192human" {
+				t.Fatalf("decide = status %q decidedBy %q", got.Msg.Status, got.Msg.DecidedBy)
+			}
+		})
+	}
+
+	g, _ := seedApprovals(t, time.Now())
+	res, err := client0192(t, g).ListApprovals(context.Background(),
+		connect.NewRequest(&gatev1.ListApprovalsRequest{Workspace: "ws-a"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	svcPeer := approvalClient(t, g, "sa/gate")
+	if _, err := svcPeer.DecideApproval(context.Background(),
+		decideReq(res.Msg.Approvals[0].Id, "0192human", "approve", bindObjValue(t))); connect.CodeOf(err) != connect.CodeUnauthenticated {
+		t.Fatalf("non-Core peer/actor mismatch: want Unauthenticated, got %v", err)
+	}
+}
+
 // client0192 is a client riding the "0192human" verified peer.
 func client0192(t *testing.T, g *Gate) gatev1connect.ApprovalServiceClient {
 	t.Helper()

@@ -85,6 +85,15 @@ func writeCanonical(buf *bytes.Buffer, v any) error {
 			}
 		}
 		buf.WriteByte(']')
+	case []string:
+		buf.WriteByte('[')
+		for i, e := range x {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			writeString(buf, e)
+		}
+		buf.WriteByte(']')
 	case map[string]any:
 		keys := make([]string, 0, len(x))
 		for k := range x {

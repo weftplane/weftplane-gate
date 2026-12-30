@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/weftplane/weftplane-gate/internal/audit"
@@ -46,6 +47,19 @@ type RegistryRecords struct {
 	entries map[string]regEntry
 	order   []string         // FIFO eviction keys
 	now     func() time.Time // overridable for tests
+
+	hits   atomic.Int64
+	misses atomic.Int64
+}
+
+// CacheHitRatio is the §9 gate_publish_state_cache_hit_ratio value: cached
+// lookups over all lookups (0 before the first lookup).
+func (r *RegistryRecords) CacheHitRatio() float64 {
+	h, m := r.hits.Load(), r.misses.Load()
+	if h+m == 0 {
+		return 0
+	}
+	return float64(h) / float64(h+m)
 }
 
 type regEntry struct {
@@ -106,6 +120,7 @@ func (r *RegistryRecords) lookup(ctx context.Context, workspace, repo, digest st
 			ttl = regNegativeTTL
 		}
 		if age := now.Sub(e.fetched); age <= ttl {
+			r.hits.Add(1)
 			r.mu.Unlock()
 			if e.negative {
 				return policy.Artifact{}, true, false, nil
@@ -115,6 +130,7 @@ func (r *RegistryRecords) lookup(ctx context.Context, workspace, repo, digest st
 		}
 	}
 	r.mu.Unlock()
+	r.misses.Add(1)
 
 	art, negative, err := r.fetch(ctx, workspace, repo, digest)
 	if err != nil {

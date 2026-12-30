@@ -153,11 +153,12 @@ func (s *ApprovalServer) DecideApproval(ctx context.Context, req *connect.Reques
 	}
 	in := req.Msg
 	principal := req.Header().Get(actorHeader)
-	// G-1: the header is an assertion; the verified peer is the proof. A
-	// client cert from the client CA never authorized deciding as someone
-	// else, so the two must name the same principal and a request with no
-	// verified peer (cert-less caller, or no client CA configured) is
-	// refused outright — the decide is never an unauthenticated control.
+	// G-1: the header is an assertion; the verified peer is the proof. Only
+	// the verified Core proxy peer (sa/core) may forward a human principal
+	// different from itself; any other client cert must name itself, and a
+	// request with no verified peer (cert-less caller, or no client CA
+	// configured) is refused outright — the decide is never an
+	// unauthenticated control.
 	peer, ok := peerctx.FromContext(ctx)
 	if !ok {
 		return nil, connect.NewError(connect.CodeUnauthenticated,
@@ -167,7 +168,7 @@ func (s *ApprovalServer) DecideApproval(ctx context.Context, req *connect.Reques
 		return nil, connect.NewError(connect.CodeInvalidArgument,
 			errors.New("decision requires the "+actorHeader+" identity header (Core-proxy forwarded actor)"))
 	}
-	if principal != peer {
+	if principal != peer && !isCorePeer(peer) {
 		return nil, connect.NewError(connect.CodeUnauthenticated,
 			errors.New(actorHeader+" does not match the verified peer identity"))
 	}

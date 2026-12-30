@@ -25,6 +25,12 @@ const (
 	TypeApprovalRequested = "io.weftplane.approval.requested"
 	TypeApprovalDecided   = "io.weftplane.approval.decided"
 	TypeApprovalExpired   = "io.weftplane.approval.expired"
+
+	// TypeAuditVerificationFailed is the §4.2 anchor/tail verification
+	// failure alert class; TypeAuditRetentionPruned records an explicit
+	// operator retention action in the Core chain.
+	TypeAuditVerificationFailed = "io.weftplane.audit.verification_failed"
+	TypeAuditRetentionPruned    = "io.weftplane.audit.retention_pruned"
 )
 
 // CoreEventsPath is Core's event-ingest endpoint. EventSource is the
@@ -117,6 +123,28 @@ func ApprovalEvent(source string, d *Decision) (*CloudEvent, bool) {
 		WefEventVersion: WefEventVersion,
 		Data:            data,
 	}, true
+}
+
+// AuditEvent builds an operational audit CloudEvent (anchor verification
+// failure, explicit retention prune) for delivery to Core's event hub.
+func AuditEvent(source, evtType, id string, at time.Time, data map[string]any) *CloudEvent {
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+	if id == "" {
+		id = NewUUIDv7()
+	}
+	return &CloudEvent{
+		SpecVersion:     "1.0",
+		Type:            evtType,
+		Source:          source,
+		ID:              id,
+		Time:            at.UTC().Format(time.RFC3339Nano),
+		DataContentType: "application/json",
+		DataSchema:      EventSchemaBase + evtType + "/1.json",
+		WefEventVersion: WefEventVersion,
+		Data:            data,
+	}
 }
 
 // Sink delivers one event; an error defers it (the forwarder retries, it

@@ -28,9 +28,10 @@
 
   Escape hatch: webhook.enabled=false renders no VWC (e.g. a plaintext-9443
   dev install, where the webhook is unreachable and a Fail policy would deny
-  every matched write).
+  every matched write). enforced=false (§3.2 standalone Gate-lite) also
+  suppresses the VWC — the runtime records advisory rows only.
 */}}
-{{- if and .Values.webhook.enabled .Values.tls.secretName }}
+{{- if and .Values.enforced .Values.webhook.enabled .Values.tls.secretName }}
 {{- $ca := lookup "v1" "Secret" .Release.Namespace .Values.tls.secretName }}
 {{- $caBundle := "" }}
 {{- if $ca }}

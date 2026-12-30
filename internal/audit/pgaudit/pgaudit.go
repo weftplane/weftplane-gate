@@ -10,13 +10,17 @@
 // the slice): rule_ids/policy_ids are text[] (policy and rule ids are
 // dotted names, not uuids), workspace_id/principal_id are text (same
 // opaque-principal rationale as the approvals slice), the table is not
-// partitioned (retention is a chart-value concern, later), and `ordinal`
-// orders rows for Tail/Since/outbox — the prev_hash chain carries the
-// tamper evidence, not the ordering.
+// partitioned (retention runs as an explicit operator prune of the oldest
+// prefix, with the prune boundary recorded in gate.chain_state so the
+// retained suffix stays verifiable and appends keep chaining from the
+// pruned head), and `ordinal` orders rows for Tail/Since/outbox and is the
+// cumulative chain length — the prev_hash chain carries the tamper
+// evidence, not the ordering.
 package pgaudit
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -65,6 +69,44 @@ func New(ctx context.Context, url string) (*Store, error) {
 
 func (s *Store) Close() { s.pool.Close() }
 
+// Ping reports Postgres reachability for /readyz.
+func (s *Store) Ping(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, opTimeout)
+	defer cancel()
+	if err := s.pool.Ping(ctx); err != nil {
+		return fmt.Errorf("pg audit: ping: %w", err)
+	}
+	return nil
+}
+
+// ChainWritable probes the append path's lock/write capability for /readyz
+// without appending a row (transaction takes the writer advisory lock,
+// checks table privileges, and rolls back).
+func (s *Store) ChainWritable(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, opTimeout)
+	defer cancel()
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("pg audit: writable begin: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck — probe only
+	if _, err := tx.Exec(ctx, `select pg_advisory_xact_lock($1)`, lockKey); err != nil {
+		return fmt.Errorf("pg audit: writable lock: %w", err)
+	}
+	var ok bool
+	err = tx.QueryRow(ctx, `select has_table_privilege('gate.decisions', 'INSERT')
+		and has_table_privilege('gate.audit_anchors', 'INSERT')
+		and has_table_privilege('gate.chain_state', 'SELECT')
+		and has_table_privilege('gate.chain_state', 'UPDATE')`).Scan(&ok)
+	if err != nil {
+		return fmt.Errorf("pg audit: writable privilege probe: %w", err)
+	}
+	if !ok {
+		return errors.New("pg audit: audit chain tables are not writable by this role")
+	}
+	return nil
+}
+
 const ddl = `
 create schema if not exists gate;
 create table if not exists gate.decisions (
@@ -98,6 +140,23 @@ create index if not exists gate_decisions_request_idx on gate.decisions (request
 create index if not exists gate_decisions_digest_idx on gate.decisions (artifact_digest);
 create index if not exists gate_decisions_workspace_time_idx on gate.decisions (workspace_id, time);
 create index if not exists gate_decisions_unforwarded_idx on gate.decisions (ordinal) where not forwarded;
+create table if not exists gate.chain_state (
+	singleton boolean primary key default true check (singleton),
+	pruned_length bigint not null default 0,
+	pruned_hash bytea,
+	pruned_at timestamptz
+);
+insert into gate.chain_state (singleton) values (true) on conflict (singleton) do nothing;
+create table if not exists gate.audit_anchors (
+	id uuid primary key,
+	anchored_at timestamptz not null,
+	head_id uuid not null,
+	head_hash bytea not null,
+	head_length bigint not null,
+	sink text not null,
+	receipt jsonb
+);
+create index if not exists gate_audit_anchors_anchored_idx on gate.audit_anchors (anchored_at desc);
 `
 
 const cols = `id, time, ordinal, eval_point, advisory, decision, would_decision,
@@ -178,9 +237,15 @@ func (s *Store) Append(d *audit.Decision) error {
 		return fmt.Errorf("pg audit: lock: %w", err)
 	}
 	var head []byte
-	err = tx.QueryRow(ctx, `select entry_hash from gate.decisions order by ordinal desc limit 1`).Scan(&head)
+	var lastOrdinal int64
+	err = tx.QueryRow(ctx, `select ordinal, entry_hash from gate.decisions order by ordinal desc limit 1`).Scan(&lastOrdinal, &head)
 	if errors.Is(err, pgx.ErrNoRows) {
-		head = append([]byte(nil), audit.GenesisHash...)
+		root, prunedLen, rootErr := chainState(ctx, tx)
+		if rootErr != nil {
+			return fmt.Errorf("pg audit: head read: %w", rootErr)
+		}
+		head = root
+		lastOrdinal = prunedLen
 	} else if err != nil {
 		return fmt.Errorf("pg audit: head read: %w", err)
 	}
@@ -190,12 +255,15 @@ func (s *Store) Append(d *audit.Decision) error {
 		return err
 	}
 	d.EntryHash = entry
-	_, err = tx.Exec(ctx, `insert into gate.decisions (id, time, eval_point, advisory, decision, would_decision,
+	// Assign the ordinal explicitly under the append lock so failed inserts
+	// cannot consume identity values and leave gaps in the chain position.
+	_, err = tx.Exec(ctx, `insert into gate.decisions (ordinal, id, time, eval_point, advisory, decision, would_decision,
 		rule_ids, policy_ids, policy_set_hash, severity, request_id,
 		subject_kind, subject_ns, subject_name, artifact_digest, workspace_id,
 		principal_id, evidence, reason, prev_hash, entry_hash, completed_at, void_reason)
-		values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)`,
-		d.ID, d.Time, d.EvalPoint, d.Advisory, d.Decision, d.WouldDecision,
+		overriding system value
+		values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)`,
+		lastOrdinal+1, d.ID, d.Time, d.EvalPoint, d.Advisory, d.Decision, d.WouldDecision,
 		d.RuleIDs, d.PolicyIDs, d.PolicySetHash, d.Severity, d.RequestID,
 		d.SubjectKind, d.SubjectNS, d.SubjectName, d.ArtifactDigest, d.WorkspaceID,
 		d.PrincipalID, d.Evidence, d.Reason, d.PrevHash, d.EntryHash, d.CompletedAt, d.VoidReason)
@@ -242,23 +310,34 @@ func (s *Store) Complete(id string, outcome string, voidReason string) error {
 	return audit.ErrConflict
 }
 
-// Verify recomputes every entry hash and the prev_hash linkage, in
-// ordinal order.
+// Verify recomputes every retained row's entry hash and prev_hash linkage
+// in ordinal order, starting from the prune boundary (or genesis when
+// nothing has been pruned), and requires ordinals to advance past the
+// prune boundary.
 func (s *Store) Verify() error {
 	ctx, cancel := opCtx()
 	defer cancel()
-	rows, err := s.pool.Query(ctx, `select `+cols+` from gate.decisions order by ordinal`)
+	root, prunedLen, err := chainState(ctx, s.pool)
+	if err != nil {
+		return fmt.Errorf("pg audit: verify state: %w", err)
+	}
+	rows, err := s.pool.Query(ctx, `select ordinal, `+cols+` from gate.decisions order by ordinal`)
 	if err != nil {
 		return fmt.Errorf("pg audit: verify: %w", err)
 	}
 	defer rows.Close()
-	prev := append([]byte(nil), audit.GenesisHash...)
+	prev := append([]byte(nil), root...)
+	prevOrdinal := prunedLen
 	i := 0
 	for rows.Next() {
-		d, err := scanDecision(rows)
+		d, ordinal, err := scanDecisionWithOrdinal(rows)
 		if err != nil {
 			return fmt.Errorf("pg audit: verify scan: %w", err)
 		}
+		if ordinal <= prevOrdinal {
+			return fmt.Errorf("audit: row %d ordinal %d does not advance past %d", i, ordinal, prevOrdinal)
+		}
+		prevOrdinal = ordinal
 		if string(d.PrevHash) != string(prev) {
 			return fmt.Errorf("audit: row %d prev_hash does not link", i)
 		}
@@ -273,6 +352,117 @@ func (s *Store) Verify() error {
 		i++
 	}
 	return rows.Err()
+}
+
+// VerifyTail verifies the last n retained rows (boundary-linked to the
+// preceding row, the prune root, or genesis). n<=0 is a no-op.
+func (s *Store) VerifyTail(n int) error {
+	if n <= 0 {
+		return nil
+	}
+	ctx, cancel := opCtx()
+	defer cancel()
+	rows, err := s.pool.Query(ctx, `select ordinal, `+cols+` from gate.decisions order by ordinal desc limit $1`, n+1)
+	if err != nil {
+		return fmt.Errorf("pg audit: verify tail: %w", err)
+	}
+	type row struct {
+		d       *audit.Decision
+		ordinal int64
+	}
+	var desc []row
+	for rows.Next() {
+		d, ordinal, err := scanDecisionWithOrdinal(rows)
+		if err != nil {
+			rows.Close()
+			return fmt.Errorf("pg audit: verify tail scan: %w", err)
+		}
+		desc = append(desc, row{d: d, ordinal: ordinal})
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	// Reverse to oldest-first.
+	for i, j := 0, len(desc)-1; i < j; i, j = i+1, j-1 {
+		desc[i], desc[j] = desc[j], desc[i]
+	}
+	var boundary []byte
+	var start []row
+	var prevOrdinal int64
+	if len(desc) == n+1 {
+		boundary = append([]byte(nil), desc[0].d.EntryHash...)
+		prevOrdinal = desc[0].ordinal
+		start = desc[1:]
+	} else {
+		root, prunedLen, err := chainState(ctx, s.pool)
+		if err != nil {
+			return fmt.Errorf("pg audit: verify tail state: %w", err)
+		}
+		boundary = root
+		prevOrdinal = prunedLen
+		start = desc
+	}
+	prev := boundary
+	for i, r := range start {
+		if r.ordinal <= prevOrdinal {
+			return fmt.Errorf("audit: tail row %d ordinal %d does not advance past %d", i, r.ordinal, prevOrdinal)
+		}
+		prevOrdinal = r.ordinal
+		if string(r.d.PrevHash) != string(prev) {
+			return fmt.Errorf("audit: tail row %d prev_hash does not link", i)
+		}
+		want, err := audit.EntryHash(r.d)
+		if err != nil {
+			return fmt.Errorf("audit: tail row %d does not canonicalize: %w", i, err)
+		}
+		if string(r.d.EntryHash) != string(want) {
+			return fmt.Errorf("audit: tail row %d entry_hash mismatch", i)
+		}
+		prev = append(prev[:0], r.d.EntryHash...)
+	}
+	return nil
+}
+
+// chainState reads the retention prune boundary.
+func chainState(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}) (root []byte, prunedLen int64, err error) {
+	var hash []byte
+	err = q.QueryRow(ctx, `select pruned_length, pruned_hash from gate.chain_state where singleton`).Scan(&prunedLen, &hash)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return append([]byte(nil), audit.GenesisHash...), 0, nil
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	if prunedLen < 0 {
+		return nil, 0, fmt.Errorf("pg audit: invalid pruned_length %d", prunedLen)
+	}
+	if prunedLen == 0 {
+		return append([]byte(nil), audit.GenesisHash...), 0, nil
+	}
+	if len(hash) != 32 {
+		return nil, 0, fmt.Errorf("pg audit: pruned boundary hash is %d bytes, want 32", len(hash))
+	}
+	return append([]byte(nil), hash...), prunedLen, nil
+}
+
+func scanDecisionWithOrdinal(row pgx.Row) (*audit.Decision, int64, error) {
+	d := &audit.Decision{}
+	var ordinal int64
+	var ruleIDs, policyIDs []string
+	err := row.Scan(&ordinal, &d.ID, &d.Time, new(int64), &d.EvalPoint, &d.Advisory, &d.Decision,
+		&d.WouldDecision, &ruleIDs, &policyIDs, &d.PolicySetHash, &d.Severity, &d.RequestID,
+		&d.SubjectKind, &d.SubjectNS, &d.SubjectName, &d.ArtifactDigest, &d.WorkspaceID,
+		&d.PrincipalID, &d.Evidence, &d.Reason, &d.PrevHash, &d.EntryHash, &d.Outcome,
+		&d.CompletedAt, &d.VoidReason)
+	if err != nil {
+		return nil, 0, err
+	}
+	d.RuleIDs, d.PolicyIDs = ruleIDs, policyIDs
+	return d, ordinal, nil
 }
 
 // Tail returns the last n decisions, oldest first.
@@ -304,22 +494,230 @@ func (s *Store) Tail(n int) ([]*audit.Decision, error) {
 	return out, nil
 }
 
-// Head returns the current chain head hash and length.
+// Head returns the current chain head hash and cumulative length (including
+// rows removed by retention pruning) (§4.2 anchoring).
 func (s *Store) Head() ([]byte, int, error) {
+	p, err := s.HeadPtr()
+	if err != nil {
+		return nil, 0, err
+	}
+	return p.Hash, int(p.Length), nil
+}
+
+// HeadPtr implements audit.HeadReader: the head decision ID, hash and
+// cumulative chain length including rows removed by an operator prune.
+func (s *Store) HeadPtr() (audit.HeadPointer, error) {
 	ctx, cancel := opCtx()
 	defer cancel()
-	var head []byte
-	err := s.pool.QueryRow(ctx, `select entry_hash from gate.decisions order by ordinal desc limit 1`).Scan(&head)
+	root, prunedLen, err := chainState(ctx, s.pool)
+	if err != nil {
+		return audit.HeadPointer{}, fmt.Errorf("pg audit: head state: %w", err)
+	}
+	var id string
+	var hash []byte
+	var ordinal int64
+	err = s.pool.QueryRow(ctx, `select id::text, entry_hash, ordinal from gate.decisions order by ordinal desc limit 1`).Scan(&id, &hash, &ordinal)
 	if errors.Is(err, pgx.ErrNoRows) {
-		head = append([]byte(nil), audit.GenesisHash...)
-	} else if err != nil {
-		return nil, 0, fmt.Errorf("pg audit: head: %w", err)
+		return audit.HeadPointer{ID: audit.ZeroHeadID, Hash: root, Length: prunedLen}, nil
 	}
-	var length int
-	if err := s.pool.QueryRow(ctx, `select count(*) from gate.decisions`).Scan(&length); err != nil {
-		return nil, 0, fmt.Errorf("pg audit: count: %w", err)
+	if err != nil {
+		return audit.HeadPointer{}, fmt.Errorf("pg audit: head: %w", err)
 	}
-	return head, length, nil
+	return audit.HeadPointer{ID: id, Hash: append([]byte(nil), hash...), Length: ordinal}, nil
+}
+
+// FirstDecisionTime returns the oldest retained decision's time.
+func (s *Store) FirstDecisionTime() (time.Time, bool, error) {
+	ctx, cancel := opCtx()
+	defer cancel()
+	var t time.Time
+	err := s.pool.QueryRow(ctx, `select time from gate.decisions order by ordinal asc limit 1`).Scan(&t)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return time.Time{}, false, nil
+	}
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("pg audit: first decision time: %w", err)
+	}
+	return t.UTC(), true, nil
+}
+
+// InsertAnchor validates and stores one gate.audit_anchors row.
+func (s *Store) InsertAnchor(a *audit.Anchor) error {
+	if a == nil {
+		return errors.New("audit: nil anchor")
+	}
+	if len(a.HeadHash) != 32 {
+		return fmt.Errorf("audit: anchor head hash must be 32 bytes")
+	}
+	if a.HeadLength < 0 {
+		return errors.New("audit: anchor head length must be non-negative")
+	}
+	if a.Sink == "" {
+		return errors.New("audit: anchor sink is required")
+	}
+	if len(a.Receipt) > 0 && !json.Valid(a.Receipt) {
+		return errors.New("audit: anchor receipt is not valid JSON")
+	}
+	if a.ID == "" {
+		a.ID = audit.NewUUIDv7()
+	}
+	if a.AnchoredAt.IsZero() {
+		a.AnchoredAt = time.Now().UTC()
+	}
+	a.AnchoredAt = a.AnchoredAt.UTC().Truncate(time.Microsecond)
+	if a.HeadID == "" {
+		a.HeadID = audit.ZeroHeadID
+	}
+	var receipt any
+	if len(a.Receipt) > 0 {
+		receipt = json.RawMessage(a.Receipt)
+	}
+	ctx, cancel := opCtx()
+	defer cancel()
+	_, err := s.pool.Exec(ctx, `insert into gate.audit_anchors (id, anchored_at, head_id, head_hash, head_length, sink, receipt)
+		values ($1,$2,$3,$4,$5,$6,$7::jsonb)`,
+		a.ID, a.AnchoredAt, a.HeadID, a.HeadHash, a.HeadLength, a.Sink, receipt)
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+		return fmt.Errorf("audit: duplicate anchor id %s", a.ID)
+	}
+	if err != nil {
+		return fmt.Errorf("pg audit: insert anchor: %w", err)
+	}
+	return nil
+}
+
+func scanAnchor(row pgx.Row) (*audit.Anchor, error) {
+	a := &audit.Anchor{}
+	var receipt []byte
+	if err := row.Scan(&a.ID, &a.AnchoredAt, &a.HeadID, &a.HeadHash, &a.HeadLength, &a.Sink, &receipt); err != nil {
+		return nil, err
+	}
+	a.AnchoredAt = a.AnchoredAt.UTC()
+	if len(receipt) > 0 {
+		a.Receipt = json.RawMessage(append([]byte(nil), receipt...))
+	}
+	return a, nil
+}
+
+const anchorCols = `id::text, anchored_at, head_id::text, head_hash, head_length, sink, receipt`
+
+// LatestAnchor returns the newest anchor by anchored_at, or
+// audit.ErrNoAnchor.
+func (s *Store) LatestAnchor() (*audit.Anchor, error) {
+	ctx, cancel := opCtx()
+	defer cancel()
+	a, err := scanAnchor(s.pool.QueryRow(ctx, `select `+anchorCols+` from gate.audit_anchors order by anchored_at desc, id desc limit 1`))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, audit.ErrNoAnchor
+	}
+	if err != nil {
+		return nil, fmt.Errorf("pg audit: latest anchor: %w", err)
+	}
+	return a, nil
+}
+
+// ListAnchors returns up to limit anchors newest-first.
+func (s *Store) ListAnchors(limit int) ([]*audit.Anchor, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	ctx, cancel := opCtx()
+	defer cancel()
+	rows, err := s.pool.Query(ctx, `select `+anchorCols+` from gate.audit_anchors order by anchored_at desc, id desc limit $1`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("pg audit: list anchors: %w", err)
+	}
+	defer rows.Close()
+	var out []*audit.Anchor
+	for rows.Next() {
+		a, err := scanAnchor(rows)
+		if err != nil {
+			return nil, fmt.Errorf("pg audit: list anchors scan: %w", err)
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// DecisionHashAtLength returns the entry hash of the 1-based cumulative
+// chain row, or audit.ErrNotFound when pruned/absent.
+func (s *Store) DecisionHashAtLength(length int64) ([]byte, error) {
+	if length <= 0 {
+		return nil, audit.ErrNotFound
+	}
+	ctx, cancel := opCtx()
+	defer cancel()
+	var hash []byte
+	err := s.pool.QueryRow(ctx, `select entry_hash from gate.decisions where ordinal = $1`, length).Scan(&hash)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, audit.ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("pg audit: decision hash at length: %w", err)
+	}
+	return append([]byte(nil), hash...), nil
+}
+
+// CountDecisionsBefore counts the contiguous chain prefix older than before
+// (dry-run preview matching PruneDecisionsBefore's delete set).
+func (s *Store) CountDecisionsBefore(ctx context.Context, before time.Time) (int64, error) {
+	ctx, cancel := context.WithTimeout(ctx, opTimeout)
+	defer cancel()
+	var n int64
+	if err := s.pool.QueryRow(ctx, `select count(*) from gate.decisions
+		where ordinal <= coalesce((select max(ordinal) from gate.decisions where time < $1), 0)`, before).Scan(&n); err != nil {
+		return 0, fmt.Errorf("pg audit: count before: %w", err)
+	}
+	return n, nil
+}
+
+// PruneDecisionsBefore removes the contiguous prefix of decisions whose
+// time predates before and records the boundary hash in gate.chain_state so
+// the retained suffix still verifies and appends keep chaining. It is an
+// explicit operator action (§4.2), never a background loop.
+func (s *Store) PruneDecisionsBefore(ctx context.Context, before time.Time) (audit.PruneResult, error) {
+	ctx, cancel := context.WithTimeout(ctx, opTimeout)
+	defer cancel()
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return audit.PruneResult{}, fmt.Errorf("pg audit: prune begin: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck — commit is the only path forward
+	if _, err := tx.Exec(ctx, `select pg_advisory_xact_lock($1)`, lockKey); err != nil {
+		return audit.PruneResult{}, fmt.Errorf("pg audit: prune lock: %w", err)
+	}
+	root, prunedLen, err := chainState(ctx, tx)
+	if err != nil {
+		return audit.PruneResult{}, fmt.Errorf("pg audit: prune state: %w", err)
+	}
+	res := audit.PruneResult{CutoffTime: before, PrunedLen: prunedLen, HeadHash: root}
+	var k int64
+	if err := tx.QueryRow(ctx, `select coalesce(max(ordinal), 0) from gate.decisions where time < $1`, before).Scan(&k); err != nil {
+		return audit.PruneResult{}, fmt.Errorf("pg audit: prune boundary: %w", err)
+	}
+	if k <= 0 {
+		return res, nil
+	}
+	var boundary []byte
+	if err := tx.QueryRow(ctx, `select entry_hash from gate.decisions where ordinal = $1`, k).Scan(&boundary); err != nil {
+		return audit.PruneResult{}, fmt.Errorf("pg audit: prune boundary hash: %w", err)
+	}
+	tag, err := tx.Exec(ctx, `delete from gate.decisions where ordinal <= $1`, k)
+	if err != nil {
+		return audit.PruneResult{}, fmt.Errorf("pg audit: prune delete: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `update gate.chain_state set pruned_length = $1, pruned_hash = $2, pruned_at = $3 where singleton`,
+		k, boundary, time.Now().UTC()); err != nil {
+		return audit.PruneResult{}, fmt.Errorf("pg audit: prune state update: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return audit.PruneResult{}, fmt.Errorf("pg audit: prune commit: %w", err)
+	}
+	res.Decisions = tag.RowsAffected()
+	res.PrunedLen = k
+	res.HeadHash = append([]byte(nil), boundary...)
+	return res, nil
 }
 
 // LatestAllows is the AllowReader half (§5.9 boot recompile): the newest

@@ -1,0 +1,33 @@
+{{- if .Values.leaderElection.enabled }}
+{{- $leaseNamespace := default .Release.Namespace .Values.leaderElection.namespace }}
+{{- /* §7.1 leader-election RBAC: Lease get/create/update in the lease
+namespace — the only API the runner calls. No Events, ConfigMaps,
+Namespaces, or Secrets. */}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "weftplane-gate.fullname" . }}-leader-election
+  namespace: {{ $leaseNamespace }}
+  labels:
+    {{- include "weftplane-gate.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "weftplane-gate.fullname" . }}-leader-election
+  namespace: {{ $leaseNamespace }}
+  labels:
+    {{- include "weftplane-gate.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "weftplane-gate.fullname" . }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "weftplane-gate.fullname" . }}-leader-election
+{{- end }}

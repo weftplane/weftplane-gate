@@ -28,7 +28,7 @@ Non-goals: Gate never stores artifacts (the Registry does), never interprets CRs
 | G3 | Complete policy contract: CEL built-in DSL (versioned set), Rego bundle escape hatch, webhook contract, decision-id annotation, Gate-owned condition writes, publish-pending visibility at admission | §5, §5.7 |
 | G4 | Independent verification at admission: Gate runs its own cosign verification with bundled roots; Registry metadata is evidence, not authority | §5.8 |
 | G5 | Approval workflow bound to decision ID + change digest; change author cannot self-approve; expiry auto-denies; every transition audited | §5.6, §4.2 |
-| G6 | Zero-loss policy-decision audit: write-ahead, hash-chained, externally anchored, INSERT/SELECT-only DB role, `request_id` correlation with Core's chain | §4.1, §4.2 |
+| G6 | Zero-loss policy-decision audit: write-ahead, hash-chained, externally anchored, least-privilege DB role, `request_id` correlation with Core's chain | §4.1, §4.2 |
 | G7 | Topology-explicit: which Gate mode ships in T0–T3, per-cluster Gate as defense-in-depth only | §3.2 |
 | G8 | Admission p99 ≤ 500 ms with warm caches; webhook timeout budget 10 s never exceeded | §5.1, §8 |
 
@@ -80,8 +80,8 @@ Non-goals: Gate never stores artifacts (the Registry does), never interprets CRs
                 │mapping+quota │verify/        │Rekor/Fulcio (bundled roots;
                 └──────────────┴───────────────┴─ offline: no network)
                                    │
-                          Postgres `gate` schema (single writer, INSERT/SELECT
-                          + column-scoped completion UPDATE; monthly partitions)
+                          Postgres `gate` schema (single writer, least-privilege
+                          role grants + guarded completion UPDATE; explicit prefix retention)
 ```
 
 | Module | Responsibility | Notes |
@@ -90,7 +90,7 @@ Non-goals: Gate never stores artifacts (the Registry does), never interprets CRs
 | Policy compiler | Watch `AgentPolicy` CRs → compile CEL (typed context), verify + load Rego bundles; versioned activation | Activation is audited; bad compiles never unload the previous set |
 | Verification engine | Independent cosign verification (manifest by digest, bundled roots), SBOM presence, SLSA trusted-builder check, scan-age evaluation | §5.8; results land in decision `evidence` |
 | Publish-state cache | Digest → publish state pulled **directly from the Registry** (§5.7); Registry `policy_state` is the source of truth, Core the sole writer | §5.7; staleness bound 60 s; unknown ⇒ fail closed |
-| Decision/audit writer | Write-ahead decision rows; hash chain; completion update | §4; INSERT/SELECT-only + column-scoped UPDATE |
+| Decision/audit writer | Write-ahead decision rows; hash chain; completion update | §4.1; least-privilege table grants + guarded completion UPDATE |
 | Status controller | Post-admission writes: `agents.weftplane.io/decision-id` annotation + `PolicyCompliant`/`Verified` per design-operator.md §4.11 | NG1; condition-scoped SSA patches (exactly one writer per condition type) |
 | Approval service | Create/list/decide approvals bound to decision + change digest | §5.6, §6.4 |
 | Eval API | Advisory evaluate endpoint Core calls for publish/promotion pre-checks and Fleet pre-flight | §6.2/§6.6; never authoritative (§6.5) |
@@ -110,12 +110,12 @@ The **enforcement point is the management cluster**; any workload-cluster Gate i
 Mode definitions:
 
 - **Gate-lite:** the admission webhook + baseline invariants (§5.2) + signature verification + the lite CEL rule set (require-signed, digest-pin, publish-state, scan-age) + decision records and audit chain. No Rego, no runtime distribution.
-- **Full:** complete built-in set, Rego bundles, approvals, promotion/runtime evaluation points, per-cluster profile, audit tooling.
-- **Defense-in-depth profile (T2/T3 workload clusters):** same webhook contract and VWC name; evaluates a **read-only compiled snapshot** of the management policy set distributed over the control stream; verification against bundled roots and the OCI mirror; decisions forwarded to the management chain. It can only *add* denies, never relax a management-cluster decision.
+- **Full:** complete built-in CEL set, approvals, promotion/runtime evaluation points, audit anchoring/verification/retention, and HA ops machinery. Rego bundles and the per-cluster profile remain deferred (§11).
+- **Defense-in-depth profile (T2/T3 workload clusters):** same webhook contract and VWC name; evaluates a **read-only compiled snapshot** of the management policy set distributed over the control stream; verification against bundled roots and the OCI mirror; decisions forwarded to the management chain. It can only *add* denies, never relax a management-cluster decision. This profile remains deferred to Fleet (§11).
 
 A per-cluster Gate is optional in all T2/T3 installs (design-operator.md §9.4 books its cost); its absence never weakens the primary enforcement argument, which lives in the management cluster before desired state leaves it.
 
-The v1.0.0 release ships Gate-lite mode plus the approval workflow and runtime-policy distribution (§5.6, §5.9); Rego bundles and the per-cluster profile are future work (§11).
+Current releases ship full mode: baseline invariants, CEL policy packs (including validated `severity` and hard/audit modes), approvals, runtime-policy distribution (§5.6, §5.9), audit anchoring/verification/retention, and HA ops machinery. Advisory Gate-lite operation remains available via `gate.enforced=false` for standalone installs only. Rego bundles, the per-cluster defense-in-depth profile, an air-gap Rekor mirror, approval delegation, and Console policy authoring remain intentionally deferred; each is tracked with its status in §11, and policy packs reject `type: rego` explicitly at compile time.
 
 ### 3.3 Input dependencies, staleness bounds, and the advisory pre-checks
 
@@ -136,7 +136,7 @@ Gate is a spoke that consumes both siblings synchronously at admission time. The
 
 ### 4.1 `gate` schema
 
-Postgres schema `gate`, single writer = Gate (the policy/approval decision audit is assigned to Gate by the platform design). App-generated UUIDv7 PKs; `jsonb` payloads; `timestamptz`; monthly range partitions on time-columned tables. Gate's DB role: `INSERT`/`SELECT` on `gate`, plus `UPDATE` restricted to the completion columns of `gate.decisions` (mirrors design-core.md §6.8's column-scoped grant).
+Postgres schema `gate`, single writer = Gate (the policy/approval decision audit is assigned to Gate by the platform design). App-generated UUIDv7 PKs; `jsonb` payloads; `timestamptz`. The shipped store keeps flat tables (`gate.decisions`, `gate.approvals`, `gate.chain_state`, `gate.audit_anchors`) and performs retention as an explicit operator prune of the oldest decision/approval prefix, recording the chain boundary in `gate.chain_state` so the retained suffix stays verifiable (§4.2). Gate's shipped DB-role grant matrix is least-privilege: `CONNECT, CREATE` on the database; `USAGE, CREATE` on schema `gate`; `SELECT, INSERT, UPDATE, DELETE` on `gate.decisions` (append, outbox/completion updates, retention prune) and `gate.approvals` (create/decide/retention prune); `SELECT, INSERT, UPDATE` on `gate.chain_state`; `SELECT, INSERT` on `gate.audit_anchors`; and `USAGE, SELECT` on the schema's sequences. Fresh umbrella installs create schema `gate` owned by `wp_gate`, so Gate's startup DDL creates and owns these tables as `wp_gate`; least-privilege, external, or pre-provisioned databases require a manual admin step — apply the idempotent admin migration `migrations/001_gate_schema.sql` before upgrading Gate (the chart does not run migrations and Gate's startup DDL never grants itself database/schema privileges). The DDL below sketches the target column shape.
 
 ```sql
 create table gate.decisions (                -- one row per evaluation (write-ahead: row before verdict)
@@ -214,15 +214,15 @@ create table gate.audit_anchors (            -- nightly external anchor
 );
 ```
 
-The `policy_revisions` ledger is **append-only**: whether a `set_hash` is live is derived as *the latest row per `set_hash`* (by `activated_at`; deactivation appends a row), so activation/deactivation never requires an out-of-role write and Gate's role stays fully INSERT/SELECT outside the `gate.decisions` completion columns (§4.2).
+The `policy_revisions` ledger is **append-only**: whether a `set_hash` is live is derived as *the latest row per `set_hash`* (by `activated_at`; deactivation appends a row), so activation/deactivation never requires an out-of-role write. The shipped tables' grant matrix is the §4.1 least-privilege set above.
 
 ### 4.2 Retention, anchoring, and single-writer discipline
 
 - **Write-ahead ordering:** for admission, the decision row is committed **before** the verdict is returned; if the audit write fails, the verdict is **deny** (`reason=fail-closed-audit`) — audit-write failure blocks the audited action, fail closed. For the eval API, the row is written before the response for the same reason.
 - **Chain:** `entry_hash = sha256(prev_hash ‖ canonical_json(time, eval_point, advisory, decision, rule_ids, policy_ids, policy_set_hash, severity, request_id, subject_*, artifact_digest, workspace_id, principal_id, evidence, reason))` (RFC 8785). `outcome`/`completed_at`/`void_reason` are excluded so the single guarded completion `UPDATE … WHERE outcome='pending'` cannot invalidate the chain. Inserts serialize on the chain head (`SELECT … FOR UPDATE`); admission volume is per-mutation (low), correctness absolute.
 - **Two independent chains:** Core's `events.audit_log` and Gate's `gate.decisions` are separately anchored and separately verifiable, correlated by `request_id` and `decision_id`. Neither chain's compromise implies the other's integrity.
-- **Anchoring:** the anchor job runs **nightly**, publishing `(head_hash, head_length)` to the operator-configured append-only sink with the receipt stored in `gate.audit_anchors`; a verifier job runs hourly (tail) and weekly (full scan), and `gate.audit_anchors` rows are verified on read. Anchor-job failure alerts (`io.weftplane.audit.verification_failed` class) and, after a grace window **bounded at 24 h** (matching the `gate_audit_chain_head_age > 26 h` alert's 24 h + 2 h shape), fails admission closed — fail-closed thereafter (audit availability is on the deploy critical path).
-- **Retention:** `gate.decisions`/`gate.approvals` partitions are retained 24 months by default (chart value), then dropped — verifiability survives via anchors (heads + lengths) and the external sink. Approvals are retained with their decisions. Dropping a partition requires an operator action that is itself audited in Core's chain (an `io.weftplane.audit` event), never a silent job.
+- **Anchoring:** the anchor job runs **nightly**, publishing `(head_hash, head_length)` to the operator-configured append-only sink with the receipt stored in `gate.audit_anchors`; a verifier job runs hourly (tail) and weekly (full scan), and `gate.audit_anchors` rows are verified on read. Anchor-job failure alerts (`io.weftplane.audit.verification_failed` class) and, after the freshness grace window past the anchor interval (default 2 h, capped at 24 h; matching the `gate_audit_chain_head_age > 26 h` alert's 24 h + 2 h shape), fails admission closed — fail-closed thereafter (audit availability is on the deploy critical path).
+- **Retention:** `gate.decisions`/`gate.approvals` rows are retained 24 months by default (chart value), then pruned — verifiability survives via anchors (heads + lengths), the external sink, and the `gate.chain_state` prune boundary. Approvals are retained with their decisions (terminal approvals only; pending rows are never pruned). Retention requires an explicit operator action (`/weftplane-gate-retention --apply`) that is itself audited in Core's chain (an `io.weftplane.audit.retention_pruned` event), never a silent job.
 
 ### 4.3 CR status and annotation writes (post-admission controller)
 
@@ -241,10 +241,10 @@ Condition *reason* vocabulary is owned by this contract (the table above); desig
 
 Write mechanics:
 
-1. On an **allow** (or `require-approval`) admission, the controller patches the stored CR: sets the `agents.weftplane.io/decision-id` annotation (main-resource patch) and the applicable conditions (status subresource patch), with `observedGeneration` set on every status write. p95 write SLA: ≤ 1 s after admission; retries on 409 with resourceVersion refetch; after 5 failed attempts the failure is an alert, never a silent skip. The main-resource annotation patch never re-enters admission: the webhook short-circuits Gate's own service account on the matched kinds (`reason=self-write`, §5.1).
+1. On an **allow** (or `require-approval`) admission, the controller patches the stored CR: sets the `agents.weftplane.io/decision-id` annotation (main-resource patch) and the applicable conditions (status subresource patch), with `observedGeneration` set on every status write. AgentRelease status writes also carry the schema-required `revision` / `appliedFleetRevision` (design-operator.md §5.6 monotonic pair): the splice seeds them from the live `metadata.generation` and `0` when the Operator has not written them yet, and never overwrites values already present. p95 write SLA: ≤ 1 s after admission; retries on 409 with resourceVersion refetch; after 5 failed attempts the failure is an alert, never a silent skip. The main-resource annotation patch never re-enters admission: the webhook short-circuits Gate's own service account on the matched kinds (`reason=self-write`, §5.1).
 2. On a **deny**, the CR was never persisted — nothing to patch; the decision row is the audit trace (Core's pre-check audit row carries the same `decision_id`).
-3. On CR **UPDATE**, the new `metadata.generation` triggers re-evaluation (admission runs on UPDATE); the controller re-patches for the new generation, and a pending Approval whose `change_digest` no longer matches is `void` with `void_reason=superseded`.
-4. If Gate's controller is down post-admission, CRs sit without conditions; the Operator's condition-wait simply does not render — degraded, never unsafe. The `gate_condition_write_lag` metric and alert cover this window.
+3. On CR **UPDATE**, the new `metadata.generation` triggers re-evaluation (admission runs on UPDATE); the controller re-patches for the new generation, and a pending Approval whose `change_digest` no longer matches is `void` with `void_reason=superseded`. A delete of a finalized CR arrives as an UPDATE whose object carries `metadata.deletionTimestamp`: it is evaluated and recorded like any UPDATE, but no condition stamp is scheduled — the object is gone before an async status write could land.
+4. If Gate's controller is down post-admission, CRs sit without conditions; the Operator's condition-wait simply does not render — degraded, never unsafe. `gate_condition_write_lag_seconds` measures the most recently landed condition stamp write (GET → status PUT, including bounded retries) and alerts above 5 s; it is stamp-write latency, not end-to-end decision-to-condition lag (an idle controller shows no fresh writes rather than a growing gauge).
 5. `AgentPolicy.status` is also Gate-written (design-operator.md §4.6: "WRITTEN BY GATE"): Gate-defined conditions `PolicyActive` (`True` = compiled and enforcing; `False` with reasons `CompileError`/`RegoUnverified`) plus `observedGeneration`.
 
 ## 5. Interfaces and APIs
@@ -589,7 +589,7 @@ Steps: (1) unmapped principal ⇒ **deny** (`gate.baseline.identity-mapped`). (2
 
 ### 6.2 Publish-time evaluation
 
-Publish is **Core-orchestrated**: Core calls Gate's **advisory** eval API (`eval_point=publish`) in parallel with Registry shape/referral validation, then commits if allowed. Gate evaluates publish-point packs (`spec.scope.kinds: [publish]`) — artifact shape rules, licenses (`wp.licenseIn`), signing/SBOM requirements — against the staged digest and returns `{decision, decisionId, ruleIds}`.
+Publish is **Core-orchestrated**: Core calls Gate's **advisory** eval API (`eval_point=publish`) in parallel with Registry shape/referral validation, then commits if allowed. Gate evaluates publish-point packs (`spec.scope.kinds: [publish]`) — artifact shape rules, licenses (`wp.licenseIn`), signing/SBOM requirements — against the staged digest and returns `{decision, decisionId, ruleIds}`. Publish pre-checks evaluate pack rules only: the admission baseline invariants (CR digest pin, Registry publish-state, deploy visibility, k8s identity mapping) describe an existing CR/artifact and do not apply before the artifact exists; the `gate.baseline.default-deny` backstop remains, so a platform with no matching publish rule denies the publish.
 
 - **Deny** ⇒ Core skips the commit and returns `422 policy-denied` + `ruleIds` (fast-feedback UX; the authoritative record is the decision row + Core's audit outcome). **An explicit pre-check deny is an application-level choice by Core, never an authoritative policy decision** — but since Core is the orchestrator, its skip is the platform behavior; Gate records the decision regardless.
 - **Unavailable** ⇒ per design-core.md §6.3 the commit may proceed **flagged `policy-pending`** (or the workspace's `publish.fail-closed=true` turns it into a retryable `503`). Gate's obligation is to make the pending state *visible* at admission (§5.7) and to clear it: Core may call the eval API **retrospectively**; an `allow` decision (`decisionId` recorded) lets Core clear the flag (`policy_state → 'clear'`, written via the Registry admin endpoint — Registry remains sole writer).
@@ -663,7 +663,7 @@ evaluate ─▶ decision row INSERT (write-ahead, chain-head serialized) ─▶ 
                 ├─ CloudEvents: io.weftplane.policy.decided / approval.* (at-least-once, design-core.md §5.6)
                 ├─ hourly verifier (tail 10k) ── failure ⇒ alert io.weftplane.audit.verification_failed class
                 └─ nightly anchor job ─▶ (head_hash, head_length) ─▶ external append-only sink
-                                            receipt → gate.audit_anchors; sink failure ⇒ fail closed after the 24 h grace (§4.2)
+                                            receipt → gate.audit_anchors; sink failure ⇒ fail closed after interval + bounded grace (default 24h + 2h = 26h; grace capped at 24h, §4.2)
 ```
 
 - Chain head serialization is `SELECT … FOR UPDATE` on the head row (admission volume is low; correctness absolute — same trade as design-core.md §6.8).
@@ -677,7 +677,7 @@ evaluate ─▶ decision row INSERT (write-ahead, chain-head serialized) ─▶ 
 - **Deploy:** §6.1 is the central flow; require-approval pauses reconciliation (§6.4).
 - **Operate:** budget breach ⇒ the Gateway's runtime decision (§1, evaluation point 4); Gate supplied the compiled policy and records the distribution; policy-constrained fallback (§5.9).
 - **Fleet rollout:** §6.6 pre-flight + per-cluster defense-in-depth; rollout abort signals (`Ready`-condition regression) are Fleet's, Gate's verdicts are inputs.
-- **Air-gapped:** bundled Fulcio/Rekor roots and key-path verification; no Rekor network access (bundle inclusion proofs); anchors to a local write-once sink; Rego bundles pre-staged by digest (§11).
+- **Air-gapped:** bundled Fulcio/Rekor roots and key-path verification; no Rekor network access (bundle inclusion proofs); anchors to a local write-once sink (file or HTTPS sink configured by the operator). Rego bundles are deferred (§11) and rejected explicitly by the policy compiler; there is no pre-staged bundle path today.
 
 ## 7. Security considerations
 
@@ -690,10 +690,10 @@ Gate's ServiceAccount (`sa/gate`, SPIFFE identity) — deny-by-default, no clust
 | `agents.weftplane.io/agentreleases, agentdefinitions, mcpartifacts, agentskills, agentprompts` | get, list, watch | controllers watch; admission reads via informer cache |
 | `…/agentreleases, …, agentprompts` (+ `/status` subresources) | update, patch | post-admission writes: decision-id annotation (main resource) + `PolicyCompliant`/`Verified` (status) — §4.3 |
 | `agents.weftplane.io/agentpolicies` (+ `/status`) | get, list, watch, update, patch | policy compiler input + Gate-owned status (`PolicyActive`, design-operator.md §4.6) |
-| `events.k8s.io/events` | create, patch | event recording |
-| `coordination.k8s.io/leases` | get, create, update | leader election |
+| `events.k8s.io/events` | **none** | Gate records audit events as CloudEvents to Core, not Kubernetes Events |
+| `coordination.k8s.io/leases` | get, create, update | leader election (the only leader-election RBAC; scoped to the lease namespace) |
 | `secrets` | **none** | Gate never reads Secrets via the API. Verification roots/keyrings arrive as **read-only volume mounts** (kubelet-resolved, mirroring design-operator.md §7.1's pattern); provider keys are the Gateway's |
-| `configmaps` (own ns) | get, list, watch | chart config only |
+| `configmaps` (own ns) | **none** | policy packs are volume-mounted ConfigMaps; Gate reads no ConfigMaps via the API |
 | `namespaces` (cluster-scoped) | get | OQ-studio-10 sandbox-class resolution: read the operator's `weftplane.io/sandbox` label off the live Namespace object (chart `namespaceClass.enabled`; off ⇒ the row is absent and sandbox contexts stay unresolved) |
 
 No `create`/`delete`/`deletecollection` on any `agents.weftplane.io` kind — Gate patches status/annotations, it never creates or removes CRs. Admission requests carry the *writer's* identity in `userInfo`; Gate's own writes are distinguishable by the `weftplane-gate` field manager.
@@ -738,13 +738,13 @@ Cross-repo gate: a contract-fixtures bump is a contract change and ships with a 
 
 ## 9. Deployment and operations
 
-- **Chart:** `weftplane-gate` Helm chart (standalone-installable next to the Operator; umbrella-chart default). Values: `replicaCount` (2), `gate.enforced` (default true; `false` prints a security warning and is intended for standalone installs only — §3.2), policy pack seeds, verification roots secret ref (volume-mounted), anchor sink URL, staleness bounds, retention.
+- **Chart:** `weftplane-gate` Helm chart (standalone-installable next to the Operator; umbrella-chart default). Values: `replicaCount` (2), `podDisruptionBudget.*` (`minAvailable: 1`), `autoscaling.*` (T3 HPA), `leaderElection.*` (Lease-only RBAC), `enforced` (maps to `gate.enforced`, default true; `false` prints a security warning and is intended for standalone installs only — §3.2), policy pack seeds, verification roots secret ref (volume-mounted), `anchor.*` sink/interval/grace, `anchor.persistence.fsGroup` for PVC writes, and `verifier.*` schedule, `retention.months`, and `networkPolicy.opsIngressCIDR` for ops-port ingress.
 - **OCI backend naming:** host-ful repo values strip the first segment when it is the OCI backend service name — the `GATE_OCI_HOST` override or the default `weftplane-oci`; a workspace namespace must not be named the backend service name (or the `GATE_OCI_HOST` value), or its host-ful repo values mis-strip and deny (fail-closed).
-- **Ports/runtime:** 9443 (webhook + ConnectRPC mTLS), 8081 ops; resources baseline requests 250 m/256 Mi, limits 1 CPU/512 Mi; PDB `minAvailable: 1`; securityContext identical to design-operator.md §9.2 (`runAsNonRoot`, read-only rootfs, dropped capabilities, seccomp RuntimeDefault).
-- **HA:** 2+ replicas; webhook served by all replicas; controllers + eval API leader-elected (per-cluster profile leader-elected per cluster); HPA on admission p99 in T3.
-- **Metrics:** `gate_admission_decisions_total{decision,eval_point,rule_id,reason}`, `gate_admission_duration_seconds`, `gate_input_staleness_seconds{source}`, `gate_policy_compile_errors_total`, `gate_policy_active_set_hash`, `gate_audit_chain_head_age`, `gate_approval_pending_count`, `gate_condition_write_lag_seconds`, `gate_publish_state_cache_hit_ratio`, `gate_rego_eval_errors_total`.
-- **Alerts/runbooks:** unevaluated-deny spike (input outage), `gate_audit_chain_head_age` > 26 h (anchor job failing), condition-write lag > 5 s, approval backlog, VWC-absent (pairs with design-core.md §7.9's refusal).
-- **Probes:** `/healthz` = process; `/readyz` = DB reachable + compiled policy set loaded + chain writable. Registry/Core **not** in readiness — an input outage is admission-affecting but the process is up (denies carry the cause); compounding readiness failures would hide the real signal.
+- **Ports/runtime:** 9443 (webhook + ConnectRPC mTLS), 8081 ops; resources baseline requests 250 m/256 Mi, limits 1 CPU/512 Mi; PDB `minAvailable: 1`; securityContext identical to design-operator.md §9.2 (`runAsNonRoot`, read-only rootfs, dropped capabilities, seccomp RuntimeDefault), plus `fsGroup` for the file-sink volume when anchoring uses a PVC.
+- **HA:** 2+ replicas; webhook and eval API served by all replicas; background controllers (approval sweep, event forwarder, anchor/verifier runner) leader-elected over a `coordination.k8s.io/v1` Lease (per-cluster profile leader-elected per cluster when shipped); leader-election lease-round failures surface immediately on `gate_leader_election_healthy` / `gate_leader_election_errors_total`, while the `/readyz` `leader-election` check fails only after 3 consecutive failed rounds or failures passing the renew deadline without a successful round; HPA on CPU baseline plus opt-in admission-latency metric in T3.
+- **Metrics:** `gate_admission_decisions_total{decision,eval_point,rule_id,reason}` (advisory/shadow outcomes labeled `decision="would-<decision>"`), `gate_admission_duration_seconds`, `gate_input_staleness_seconds{source}`, `gate_policy_compile_errors_total`, `gate_policy_active_set_hash` (superseded hash series deleted, not zeroed), `gate_audit_chain_head_age`, `gate_approval_pending_count`, `gate_condition_write_lag_seconds` (stamp-write latency, not end-to-end decision-to-condition lag), `gate_publish_state_cache_hit_ratio`, `gate_rego_eval_errors_total`, `gate_leader_election_healthy`, `gate_leader_election_errors_total`. Store-error gauges expose `NaN` rather than misleading `0`.
+- **Alerts/runbooks:** unevaluated-deny spike (input outage), `gate_audit_chain_head_age` > 26 h (anchor job failing), condition-stamp write lag > 5 s, approval backlog, leader-election failures, VWC-absent (pairs with design-core.md §7.9's refusal).
+- **Probes:** `/healthz` = process; `/readyz` = DB reachable + compiled policy set loaded + chain writable + (when enabled) leader-election rounds healthy beyond the debounce (3 consecutive failures or renew deadline exceeded); single transient lease-round failures keep readiness green while surfacing on health metrics. Registry/Core **not** in readiness — an input outage is admission-affecting but the process is up (denies carry the cause); compounding readiness failures would hide the real signal.
 - **Air-gap:** bundled roots, offline verify, local anchor sink; no egress beyond the OCI mirror and Postgres. Upgrade: policy-set activation is atomic (previous set serves until the new compiles); webhook config changes follow the §5.1 ordering.
 
 ## 10. Risks
@@ -760,18 +760,19 @@ Cross-repo gate: a contract-fixtures bump is a contract change and ships with a 
 | 7 | Approval flow deadlock: approver pool unavailable | Deploy stalls (by design, but operationally painful) | Expiry bounds the stall (deny, not forever); approval inbox alerts; quorum via groups |
 | 8 | Hub-and-spoke ambiguity over Gate→Registry reads | Cross-doc inconsistency | Read-only Registry metadata reads documented as the exception (§3.3); NetworkPolicy allowlists the path (design-registry.md §7.5); the umbrella decision log records it |
 
-## 11. Open items
+## 11. Open items and intentional deferrals
 
-Additive or profile-scoped future work; none of these gate the core admission, verification, audit, or approval paths:
+Additive or profile-scoped future work; none of these gate the core admission, verification, audit, or approval paths. Each row records its current disposition so the deferral is explicit rather than an unstated gap.
 
-| Item | Description | Coordination |
-|---|---|---|
-| Per-cluster defense-in-depth profile | Policy-snapshot distribution and audit-forwarding channel over the Fleet control stream, plus the workload-cluster counterpart to the enforcement-presence probe (design-core.md §7.9) | Fleet (`design-fleet.md`) |
-| Air-gapped Fulcio/Rekor mirror | Local Rekor mirror vs bundle-only verification; mirror refresh procedure | Gate, with the air-gap profile ([design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md)) |
-| Runtime-policy contract evolution | Additive schema growth under `wfpolicy/v1` (§5.9), co-owned field shapes | Gateway (`design-gateway.md`) |
-| `severity` field on `AgentPolicy` rules | Additive `v1alpha1` schema change (§5.2), plus policy-pack authoring UX | Operator (schema); Console (authoring) |
-| Approval delegation | Not supported in v1.0 — use groups (§5.6); revisit semantics with Core IAM | Core (IAM) + Gate |
-| Rego bundle support | Specified in §5.4; lands after the built-in CEL set is proven in deployment | Gate |
+| Item | Description | Status | Rationale / coordination |
+|---|---|---|---|
+| Per-cluster defense-in-depth profile | Policy-snapshot distribution and audit-forwarding channel over the Fleet control stream, plus the workload-cluster counterpart to the enforcement-presence probe (design-core.md §7.9) | **Deferred** | Fleet owns the control-stream snapshot/audit-forwarding and probe contract (`design-fleet.md`); management-cluster Gate remains the primary enforcement point (§3.2). |
+| Air-gapped Fulcio/Rekor mirror | Local Rekor mirror vs bundle-only verification; mirror refresh procedure | **Partially shipped — network mirror deferred** | Gate ships bundled roots, offline bundle-only verification, and local file/HTTPS append-only anchor sinks (§6.8). A network Rekor mirror and its refresh procedure remain deferred with the air-gap profile; offline verification does not require one. |
+| Runtime-policy contract evolution | Additive schema growth under `wfpolicy/v1` (§5.9), co-owned field shapes | **Deferred — joint evolution** | Additive changes are coordinated with Gateway (`design-gateway.md`); `wfpolicy/v1` remains the stable distributed contract. |
+| `severity` field on `AgentPolicy` rules | Additive `v1alpha1` schema change (§5.2), plus policy-pack authoring UX | **Gate side shipped; Operator/Console side deferred** | Gate policy rules already accept and validate `severity` (`info|low|medium|high|critical`, default `medium`) and include it in the active set hash and decision records. The Operator CRD schema change and Console authoring UX remain with Operator and Console respectively. |
+| Approval delegation | Not supported in v1.0 — use groups (§5.6); revisit semantics with Core IAM | **Deferred** | Group eligibility is supported; delegated approval semantics require Core IAM coordination before Gate can bind them safely. |
+| Rego bundle support | Specified in §5.4; lands after the built-in CEL set is proven in deployment | **Deferred — explicit rejection** | Gate supports CEL policy packs only; a rule declaring `type: rego` is rejected at compile time with an explicit deferred-design message so misconfiguration fails closed and loudly. |
+| Console policy authoring UX | Authoring/editing policy packs and `AgentPolicy` rules from Studio/Console | **Deferred — Console-owned** | Gate validates and loads packs; the authoring surface belongs to Console and depends on Operator schema additions above. |
 
 ## 12. Design decisions
 
@@ -781,7 +782,7 @@ Additive or profile-scoped future work; none of these gate the core admission, v
 | 2 | Webhook contract exactly per §5.1: name `weftplane-gate-policy.weftplane.io`, `failurePolicy: Fail`, 3 kinds × CREATE/UPDATE, owner annotation `weftplane.io/webhook-owner: gate` | Fail-closed admission plus a stable identity for the enforcement-presence probe (design-core.md §7.9); independence from the Operator's webhook | Matching all 8 kinds (rejected: skills/prompts verify post-admission; policy writes must not admission-deadlock) |
 | 3 | **Decision-id annotation + `PolicyCompliant`/`Verified` are written post-admission by Gate's controller** — never at admission | A validating webhook cannot mutate; status writes belong after admission | Mutating webhook (rejected) |
 | 4 | Publish-state visibility via a **direct Registry pull** (60 s cache; ≤ 60 s staleness, unavailable ⇒ deny) of Registry's `policy_state` (sole writer: Core's service identity, via the Registry admin endpoint); unknown digest ⇒ deny | §5.7: publish state is Registry metadata like verification status — the documented read exception (§3.3) and design-registry.md §7.5's allowlist already cover the path; a Core-served hop would add a new endpoint without adding a trust property; Registry stays system of record; push would add an at-least-once write path across the chain-independence boundary (§4.2) | Core-served snapshot (superseded: new Core endpoint + extra hop for a fact Gate may read directly under the sanctioned exception); Core→Gate push (rejected: staleness + new write path); webhook-synchronous per-request fetch (rejected: latency, availability coupling without cache) |
-| 5 | Audit: write-ahead hash-chained `gate.decisions`; INSERT/SELECT-only role + column-scoped completion; nightly external anchor; 24-month default retention | Fail-closed audit durability (§4.2); independently verifiable chains; mirrors design-core.md §6.8's proven pattern | Post-hoc audit writes (rejected: audit-write failure must block the audited action); shared chain with Core (rejected: the chains must be independently verifiable) |
+| 5 | Audit: write-ahead hash-chained `gate.decisions`; least-privilege DB role (see §4.1 grant matrix) with guarded completion updates; nightly external anchor; 24-month default retention | Fail-closed audit durability (§4.2); independently verifiable chains; mirrors design-core.md §6.8's proven pattern | Post-hoc audit writes (rejected: audit-write failure must block the audited action); shared chain with Core (rejected: the chains must be independently verifiable) |
 | 6 | `require-approval` **allows the desired-state write** but blocks render via `PolicyCompliant=False/ApprovalPending`; Approval binds decision_id + change digest; author self-approval blocked; expiry auto-denies | The Operator waits on conditions (design-operator.md §4.11); approvals bind decision + digest; holding beats allowing | Deny-until-approved (rejected: CR churn, no pause semantics, breaks the operator's condition-wait) |
 | 7 | Gate verifies signatures **independently** at admission (own cosign, bundled roots); Registry metadata is evidence | Defense against registry poisoning (§7.3) | Trust Registry `cosign_status` (rejected: single point of compromise) |
 | 8 | Topology modes: T0 lite/full single-replica (disableable with a warning; standalone installs only), T1 full HA, T2/T3 management-first + optional defense-in-depth per-cluster profile | Management-first enforcement (§3.2); per-cluster Gate is defense-in-depth; design-operator.md §9.4 books its cost | Mandatory per-cluster Gate (rejected: cost; defense-in-depth posture) |

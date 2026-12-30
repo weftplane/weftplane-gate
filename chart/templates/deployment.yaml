@@ -6,7 +6,9 @@ metadata:
   labels:
     {{- include "weftplane-gate.labels" . | nindent 4 }}
 spec:
+  {{- if not .Values.autoscaling.enabled }}
   replicas: {{ .Values.replicaCount }}
+  {{- end }}
   selector:
     matchLabels:
       {{- include "weftplane-gate.selectorLabels" . | nindent 6 }}
@@ -26,30 +28,34 @@ spec:
         checksum/policy-packs: {{ (lookup "v1" "ConfigMap" .Release.Namespace .Values.policyPacksConfigMap).data | toJson | sha256sum }}
       {{- end }}
     spec:
-      {{- if or .Values.conditionWriter.enabled .Values.namespaceClass.enabled }}
+      {{- if or .Values.conditionWriter.enabled .Values.namespaceClass.enabled .Values.sandboxRuns.enabled .Values.leaderElection.enabled }}
       {{- /* SHA-4 ruling: automount is acceptable for the gate pod — the
-      SA token is the condition writer's and the namespace-class reader's
-      only credential, and their RBAC is scoped to the status subresources
-      and read-only namespace GETs. */}}
+      SA token is the condition writer's, namespace-class reader's,
+      SandboxRun resolver's, and leader-election Lease client's only
+      credential, and their RBAC is scoped to the status subresources,
+      read-only reads, and Lease coordination. */}}
       automountServiceAccountToken: true
       serviceAccountName: {{ include "weftplane-gate.fullname" . }}
       {{- else }}
       automountServiceAccountToken: false # no in-cluster API calls when the writers are off (L-3)
       {{- end }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       securityContext: # pod-level hardening (M-6); matches distroless nonroot UID/GID
         runAsNonRoot: true
         runAsUser: 65532
         runAsGroup: 65532
+        {{- if and .Values.anchor.enabled (not .Values.anchor.sink.url) .Values.anchor.persistence.fsGroup }}
+        fsGroup: {{ .Values.anchor.persistence.fsGroup }}
+        {{- end }}
         seccompProfile:
           type: RuntimeDefault
       containers:
         - name: {{ .Chart.Name }}
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default (printf "v%s" .Chart.AppVersion) }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          {{- with .Values.imagePullSecrets }}
-          imagePullSecrets:
-            {{- toYaml . | nindent 12 }}
-          {{- end }}
           env:
             # Ports; the process, service, and probes agree (§7.2).
             - name: PORT
@@ -58,6 +64,56 @@ spec:
               value: {{ .Values.admissionPort | quote }}
             - name: GATE_SERVICE_ACCOUNT
               value: {{ .Values.gateServiceAccount | default (printf "system:serviceaccount:%s:%s" .Release.Namespace (include "weftplane-gate.fullname" .)) | quote }}
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: GATE_ENFORCED
+              value: {{ .Values.enforced | quote }}
+            - name: GATE_LEADER_ELECTION
+              value: {{ ternary "on" "off" .Values.leaderElection.enabled | quote }}
+            {{- if .Values.leaderElection.enabled }}
+            - name: GATE_LEASE_NAMESPACE
+              value: {{ default .Release.Namespace .Values.leaderElection.namespace | quote }}
+            - name: GATE_LEASE_NAME
+              value: {{ .Values.leaderElection.leaseName | quote }}
+            - name: GATE_LEASE_IDENTITY
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            {{- end }}
+            {{- if .Values.anchor.enabled }}
+            {{- if .Values.anchor.sink.url }}
+            - name: GATE_ANCHOR_SINK_URL
+              value: {{ .Values.anchor.sink.url | quote }}
+            {{- if .Values.anchor.sink.tokenSecretName }}
+            - name: GATE_ANCHOR_SINK_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.anchor.sink.tokenSecretName }}
+                  key: {{ .Values.anchor.sink.tokenSecretKey }}
+            {{- end }}
+            {{- else }}
+            - name: GATE_ANCHOR_SINK_FILE
+              value: {{ .Values.anchor.sink.filePath | quote }}
+            {{- end }}
+            - name: GATE_ANCHOR_INTERVAL
+              value: {{ .Values.anchor.interval | quote }}
+            - name: GATE_ANCHOR_RETRY_INTERVAL
+              value: {{ .Values.anchor.retryInterval | quote }}
+            - name: GATE_ANCHOR_GRACE
+              value: {{ .Values.anchor.grace | quote }}
+            - name: GATE_ANCHOR_TAIL_INTERVAL
+              value: {{ .Values.verifier.tailInterval | quote }}
+            - name: GATE_ANCHOR_TAIL_SIZE
+              value: {{ .Values.verifier.tailSize | quote }}
+            - name: GATE_ANCHOR_FULL_INTERVAL
+              value: {{ .Values.verifier.fullInterval | quote }}
+            {{- end }}
             {{- if or .Values.policyPacks .Values.policyPacksConfigMap }}
             - name: GATE_POLICIES_FILE
               value: /etc/weftplane-gate/policies/packs.json
@@ -185,6 +241,10 @@ spec:
               mountPath: /etc/weftplane-gate/policies
               readOnly: true
             {{- end }}
+            {{- if and .Values.anchor.enabled (not .Values.anchor.sink.url) }}
+            - name: anchors
+              mountPath: {{ dir .Values.anchor.sink.filePath | quote }}
+            {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -222,4 +282,13 @@ spec:
         - name: policy-packs
           configMap:
             name: {{ .Values.policyPacksConfigMap }}
+        {{- end }}
+        {{- if and .Values.anchor.enabled (not .Values.anchor.sink.url) }}
+        - name: anchors
+          {{- if .Values.anchor.persistence.existingClaim }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.anchor.persistence.existingClaim }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
         {{- end }}

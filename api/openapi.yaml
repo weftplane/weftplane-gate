@@ -1,44 +1,75 @@
 openapi: 3.1.0
 info:
   title: Weftplane Gate API
-  version: 0.1.0
+  version: 1.0.7
   description: |
-    Weftplane Gate surface (docs/design-gate.md §5.1, §6.2, §7.2). Gate
-    deliberately exposes no public REST API: the C5 enforcement surface is
-    the admission webhook consumed by kube-apiserver; the eval API is
+    Weftplane Gate surface (docs/design-gate.md §5.1, §4.2, §6.2, §7.2).
+    Gate deliberately exposes no public REST API: the C5 enforcement surface
+    is the admission webhook consumed by kube-apiserver; the eval API is
     advisory and consumed by Core; the decision/audit reads serve Core and
     the Console. All non-ops endpoints terminate on 9443 (TLS; client mTLS
-    with the Core wiring). The ConnectRPC transport of the same
-    contracts lands with the Core wiring — the JSON shapes are the C5
-    contract either way.
+    with the Core wiring). Ops endpoints are on 8081: /readyz and /metrics
+    exist only there, while /healthz is also served on both 8081 and 9443
+    (the webhook listener's liveness path). The top-level server is 9443
+    only; each ops path overrides servers explicitly so ops-only paths do
+    not inherit it. The ConnectRPC transport of the same contracts is also
+    served on 9443.
 servers:
-  - url: http://localhost:8081
-    description: Local ops surface.
+  - url: https://localhost:9443
+    description: Admission, eval, decision/audit reads, approvals, and ConnectRPC (TLS/mTLS).
 paths:
   /healthz:
+    servers:
+      - url: http://localhost:8081
+        description: Ops port liveness endpoint.
+      - url: https://localhost:9443
+        description: Webhook listener liveness endpoint.
     get:
       summary: Liveness probe
       operationId: getHealthz
       responses:
         "200":
-          description: Service is alive.
+          description: Process is alive.
           content:
             text/plain:
               schema:
                 type: string
                 const: ok
   /readyz:
+    servers:
+      - url: http://localhost:8081
+        description: Ops port only.
     get:
       summary: Readiness probe
       operationId: getReadyz
       responses:
         "200":
-          description: Service is ready.
+          description: Service is ready (datastore reachable, compiled policy set loaded, audit chain writable, and leader-election lease rounds healthy when enabled; readiness is debounced over 3 consecutive failures or renew-deadline expiry, while health metrics update immediately).
           content:
             text/plain:
               schema:
                 type: string
                 const: ok
+        "503":
+          description: Readiness checks failed (body names the failing checks).
+          content:
+            text/plain:
+              schema:
+                type: string
+  /metrics:
+    servers:
+      - url: http://localhost:8081
+        description: Ops port only.
+    get:
+      summary: Prometheus metrics (ops port)
+      operationId: getMetrics
+      responses:
+        "200":
+          description: Prometheus text exposition including the gate_* metric set.
+          content:
+            text/plain:
+              schema:
+                type: string
   /admission:
     post:
       summary: Admission webhook (kube-apiserver only; deploy-admission, binding)
@@ -113,6 +144,38 @@ paths:
                   head: { type: string }
                   length: { type: integer }
                   errors: { type: array, items: { type: string } }
+  /v1/audit/anchors:
+    get:
+      summary: Stored §4.2 audit anchors verified on read
+      operationId: getAuditAnchors
+      parameters:
+        - name: limit
+          in: query
+          description: Maximum number of anchors to return (1-100).
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+      responses:
+        "200":
+          description: Anchors with on-read verification status.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  anchors:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: string }
+                        anchoredAt: { type: string, format: date-time }
+                        headId: { type: string }
+                        headHash: { type: string }
+                        headLength: { type: integer }
+                        sink: { type: string }
+                        receipt: { type: object }
+                        verifiable: { type: boolean }
+                        verified: { type: boolean }
+                        verificationError: { type: string }
 components:
   schemas:
     AdmissionReview:

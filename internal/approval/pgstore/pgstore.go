@@ -8,12 +8,15 @@
 // Schema deviations from the §4.1 sketch (decision-log entry accompanies
 // the slice): decision_id/requested_by/decided_by are text (the actor
 // boundary is an opaque principal string; production values are uuid v7,
-// but the contract tests drive the same seeds through both backends), the
-// FK to gate.decisions is deferred to the audit-chain slice (insert
-// ordering is not yet guaranteed), and the quorum record list, workspace,
-// and snapshotted object get columns the sketch folded away — quorum
-// distinct-counting needs the records, and §5.6 GetApproval serves the
-// snapshot. change_digest stays bytea: the canonical-JSON sha256, raw.
+// but the contract tests drive the same seeds through both backends), and
+// there is intentionally no FK from decision_id to gate.decisions:
+// admission binds a pending approval BEFORE it appends the decision row
+// (write-ahead ordering; the decision's evidence carries approvalId), so
+// the referenced row may not exist yet when the approval is created.
+// Quorum record list, workspace, and the snapshotted object get columns
+// the sketch folded away — quorum distinct-counting needs the records, and
+// §5.6 GetApproval serves the snapshot. change_digest stays bytea: the
+// canonical-JSON sha256, raw.
 package pgstore
 
 import (
@@ -69,6 +72,41 @@ func New(ctx context.Context, url string) (*Store, error) {
 }
 
 func (s *Store) Close() { s.pool.Close() }
+
+// Ping reports Postgres reachability for /readyz.
+func (s *Store) Ping(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, opTimeout)
+	defer cancel()
+	if err := s.pool.Ping(ctx); err != nil {
+		return fmt.Errorf("pg approvals: ping: %w", err)
+	}
+	return nil
+}
+
+// CountApprovalsBefore counts terminal approvals older than the cutoff
+// (dry-run preview for the retention operator tool).
+func (s *Store) CountApprovalsBefore(ctx context.Context, before time.Time) (int64, error) {
+	ctx, cancel := context.WithTimeout(ctx, opTimeout)
+	defer cancel()
+	var n int64
+	if err := s.pool.QueryRow(ctx, `select count(*) from gate.approvals where created_at < $1 and status <> 'pending'`, before).Scan(&n); err != nil {
+		return 0, fmt.Errorf("pg approvals: count before: %w", err)
+	}
+	return n, nil
+}
+
+// PruneApprovalsBefore drops terminal approvals created before the cutoff;
+// pending rows are never removed by retention. It is part of the explicit
+// operator retention action (§4.2), never a background job.
+func (s *Store) PruneApprovalsBefore(ctx context.Context, before time.Time) (int64, error) {
+	ctx, cancel := context.WithTimeout(ctx, opTimeout)
+	defer cancel()
+	tag, err := s.pool.Exec(ctx, `delete from gate.approvals where created_at < $1 and status <> 'pending'`, before)
+	if err != nil {
+		return 0, fmt.Errorf("pg approvals: prune: %w", err)
+	}
+	return tag.RowsAffected(), nil
+}
 
 const ddl = `
 create schema if not exists gate;

@@ -38,9 +38,11 @@ var severities = map[string]bool{
 
 // Rule is one policy rule (§5.2). IDs are globally unique, reverse-DNS
 // dotted (e.g. gate.signing.require-cosign). require-approval rules must
-// carry an Approval spec (compile error otherwise).
+// carry an Approval spec (compile error otherwise). Type defaults to "cel";
+// Rego bundles are deferred (§11) and are refused explicitly at compile.
 type Rule struct {
 	ID         string        `json:"id"`
+	Type       string        `json:"type,omitempty"`
 	Expression string        `json:"expression"`
 	Action     Action        `json:"action"`
 	Severity   string        `json:"severity"`
@@ -142,6 +144,13 @@ func CompilePacks(env *cel.Env, packs []Pack) (*Set, error) {
 func validateRule(r Rule) error {
 	if r.ID == "" || !strings.Contains(r.ID, ".") {
 		return fmt.Errorf("rule ID %q: must be non-empty reverse-DNS dotted", r.ID)
+	}
+	switch r.Type {
+	case "", "cel":
+	case "rego":
+		return fmt.Errorf("rule %q: rule type \"rego\" is not supported by this build: Rego bundle evaluation is deferred (design-gate §11); only CEL expressions are evaluated", r.ID)
+	default:
+		return fmt.Errorf("rule %q: rule type %q invalid (only \"cel\" is supported)", r.ID, r.Type)
 	}
 	if len(r.Expression) > MaxExpressionBytes {
 		return fmt.Errorf("rule %q: expression %d bytes exceeds %d", r.ID, len(r.Expression), MaxExpressionBytes)

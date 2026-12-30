@@ -2,7 +2,8 @@
 kube-apiserver (the cert-less webhook) plus the mTLS peers — the release
 namespace (Core/Gateway/Console eval, approval, policy-distribution calls)
 and any extra namespaces named in values — and ops-port ingress for the
-kubelet probes. Egress covers the registry/Core/Postgres backends and
+kubelet probes and Prometheus scrapers, admitted from opsIngressCIDR
+(default any source). Egress covers the registry/Core/Postgres backends and
 cluster DNS. CIDRs are values — pin them per cluster in production. */}}
 {{- if .Values.networkPolicy.enabled }}
 apiVersion: networking.k8s.io/v1
@@ -37,7 +38,10 @@ spec:
       ports:
         - protocol: TCP
           port: {{ .Values.admissionPort }}
-    - ports:
+    - from:
+        - ipBlock:
+            cidr: {{ .Values.networkPolicy.opsIngressCIDR | default "0.0.0.0/0" }}
+      ports:
         - protocol: TCP
           port: {{ .Values.opsPort }}
   egress:

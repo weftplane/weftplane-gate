@@ -21,21 +21,26 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/weftplane/weftplane-gate/internal/admission"
+	"github.com/weftplane/weftplane-gate/internal/anchor"
 	"github.com/weftplane/weftplane-gate/internal/approval"
 	"github.com/weftplane/weftplane-gate/internal/approval/pgstore"
 	"github.com/weftplane/weftplane-gate/internal/audit"
 	"github.com/weftplane/weftplane-gate/internal/audit/pgaudit"
 	"github.com/weftplane/weftplane-gate/internal/gate"
 	"github.com/weftplane/weftplane-gate/internal/kubecond"
+	"github.com/weftplane/weftplane-gate/internal/leaderelection"
+	"github.com/weftplane/weftplane-gate/internal/metrics"
 	"github.com/weftplane/weftplane-gate/internal/policy"
 	"github.com/weftplane/weftplane-gate/internal/runtimepolicy"
 )
@@ -89,6 +94,20 @@ func run(log *slog.Logger) error {
 	opsAddr := ":" + envOr("PORT", defaultOpsPort)
 	admitAddr := ":" + envOr("ADMIT_PORT", defaultAdmitPort)
 
+	m := metrics.NewGate()
+	enforced, err := envBool("GATE_ENFORCED", true)
+	if err != nil {
+		return err
+	}
+	m.SetEnforced(enforced)
+	if !enforced {
+		log.Error("SECURITY WARNING: gate.enforced=false — admission is advisory-only (all binding admissions allow); standalone installs only")
+	}
+	leaderElection, err := envBool("GATE_LEADER_ELECTION", false)
+	if err != nil {
+		return err
+	}
+
 	var packs []policy.Pack
 	if path := os.Getenv("GATE_POLICIES_FILE"); path != "" {
 		loaded, err := loadPacks(path)
@@ -102,6 +121,7 @@ func run(log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	m.SetPolicyActiveSetHash(engine.PolicySetHash())
 
 	memChain := audit.NewStore()
 	// D-14: ABSENT GATE_POSTGRES_URL keeps both stores in memory; a
@@ -110,6 +130,7 @@ func run(log *slog.Logger) error {
 	var approvals approval.Storer = approval.NewStore()
 	var cursor audit.Cursor = audit.NewMemoryCursor(memChain)
 	var writer admission.DecisionWriter = memChain
+	var ledger audit.ChainLedger = memChain
 	if u := os.Getenv("GATE_POSTGRES_URL"); u != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		ps, err := pgstore.New(ctx, u)
@@ -126,6 +147,7 @@ func run(log *slog.Logger) error {
 		}
 		defer pa.Close()
 		writer, cursor = pa, pa
+		ledger = pa
 		log.Info("decision + approval stores durable", "backend", "postgres")
 	} else {
 		log.Info("decision + approval stores in-memory", "reason", "GATE_POSTGRES_URL unset")
@@ -155,6 +177,7 @@ func run(log *slog.Logger) error {
 	// started once the run context exists.
 	var eventForwarder *audit.Forwarder
 	var eventForwardEvery time.Duration
+	var coreEventsSink audit.Sink
 	if u := os.Getenv("GATE_CORE_URL"); u != "" {
 		hc, err := admission.CoreTransport()
 		if err != nil {
@@ -181,9 +204,10 @@ func run(log *slog.Logger) error {
 		if perr != nil {
 			return fmt.Errorf("GATE_EVENT_FORWARD_INTERVAL is not a duration: %w", perr)
 		}
+		coreEventsSink = &audit.HTTPSink{URL: strings.TrimRight(u, "/") + audit.CoreEventsPath, Client: hc}
 		fwd := &audit.Forwarder{
 			Cursor: cursor,
-			Sink:   &audit.HTTPSink{URL: strings.TrimRight(u, "/") + audit.CoreEventsPath, Client: hc},
+			Sink:   coreEventsSink,
 			Source: audit.EventSource,
 			Log:    func(msg, rowID string, err error) { log.Warn(msg, "rowId", rowID, "err", err) },
 		}
@@ -230,15 +254,129 @@ func run(log *slog.Logger) error {
 	default:
 		return fmt.Errorf("GATE_NAMESPACE_CLASS %q is not on/off", v)
 	}
+	// §4.2 nightly anchor + hourly/weekly verifier. No sink configured
+	// disables anchoring (and its freshness enforcement) loudly; the
+	// chart's default file sink enables both in-cluster.
+	var anchorRunner *anchor.Runner
+	anchorSinkURL := os.Getenv("GATE_ANCHOR_SINK_URL")
+	anchorSinkFile := os.Getenv("GATE_ANCHOR_SINK_FILE")
+	if anchorSinkURL != "" || anchorSinkFile != "" {
+		var sink anchor.Sink
+		if anchorSinkURL != "" {
+			sink = &anchor.HTTPSink{URL: anchorSinkURL, Token: os.Getenv("GATE_ANCHOR_SINK_TOKEN")}
+		} else {
+			sink = &anchor.FileSink{Path: anchorSinkFile}
+		}
+		interval, err := envDuration("GATE_ANCHOR_INTERVAL", anchor.DefaultInterval.String())
+		if err != nil {
+			return err
+		}
+		retry, err := envDuration("GATE_ANCHOR_RETRY_INTERVAL", anchor.DefaultRetryInterval.String())
+		if err != nil {
+			return err
+		}
+		grace, err := envDuration("GATE_ANCHOR_GRACE", anchor.DefaultGrace.String())
+		if err != nil {
+			return err
+		}
+		tailEvery, err := envDuration("GATE_ANCHOR_TAIL_INTERVAL", anchor.DefaultTailEvery.String())
+		if err != nil {
+			return err
+		}
+		fullEvery, err := envDuration("GATE_ANCHOR_FULL_INTERVAL", anchor.DefaultFullEvery.String())
+		if err != nil {
+			return err
+		}
+		tailSize, err := envInt("GATE_ANCHOR_TAIL_SIZE", anchor.DefaultTailSize)
+		if err != nil {
+			return err
+		}
+		anchorRunner = &anchor.Runner{
+			Store:     ledger,
+			Sink:      sink,
+			Events:    coreEventsSink,
+			Source:    audit.EventSource,
+			Interval:  interval,
+			Retry:     retry,
+			Grace:     grace,
+			TailEvery: tailEvery,
+			TailSize:  tailSize,
+			FullEvery: fullEvery,
+			Log:       func(msg string, err error) { log.Warn(msg, "err", err) },
+			OnVerificationFailure: func(kind string, err error) {
+				m.IncVerificationFailure()
+				log.Error("audit verification failed", "kind", kind, "err", err)
+			},
+		}
+		log.Info("audit anchoring enabled", "interval", interval, "grace", grace, "tailEvery", tailEvery, "fullEvery", fullEvery)
+	} else {
+		log.Warn("no audit anchor sink configured; nightly anchoring, freshness enforcement, and chain verifier are disabled")
+	}
+	var anchorFreshness func() error
+	if anchorRunner != nil {
+		anchorFreshness = anchorRunner.CheckFreshness
+	}
+
+	m.Registry().GaugeFunc("gate_approval_pending_count", "Pending approval requests.", func() float64 {
+		list, err := approvals.List()
+		if err != nil {
+			return math.NaN()
+		}
+		n := 0
+		for _, a := range list {
+			if a.Status == approval.StatusPending {
+				n++
+			}
+		}
+		return float64(n)
+	})
+	m.Registry().GaugeFunc("gate_audit_chain_head_age", "Seconds since the newest audit anchor (or oldest retained decision before any anchor).", func() float64 {
+		if anchorRunner != nil {
+			return anchorRunner.HeadAgeSeconds()
+		}
+		a, err := ledger.LatestAnchor()
+		if err == nil {
+			age := time.Since(a.AnchoredAt).Seconds()
+			if age < 0 {
+				return 0
+			}
+			return age
+		}
+		if !errors.Is(err, audit.ErrNoAnchor) {
+			return math.NaN()
+		}
+		t, ok, err := ledger.FirstDecisionTime()
+		if err != nil {
+			return math.NaN()
+		}
+		if ok {
+			age := time.Since(t).Seconds()
+			if age < 0 {
+				return 0
+			}
+			return age
+		}
+		return 0
+	})
+	m.Registry().GaugeFunc("gate_condition_write_lag_seconds", "Latency in seconds of the most recently landed condition stamp write (GET plus status PUT and bounded retries). This is stamp-write latency, not end-to-end decision-to-condition lag.", func() float64 {
+		if conditions != nil {
+			return conditions.LastLagSeconds()
+		}
+		return 0
+	})
+
 	g := &admission.Gate{
-		Engine:     engine,
-		Identity:   identity,
-		Records:    records,
-		Quotas:     quotas,
-		Writer:     writer,
-		Namespaces: namespaces,
-		GateSA:     envOr("GATE_SERVICE_ACCOUNT", "system:serviceaccount:weftplane-system:weftplane-gate"),
-		Now:        time.Now,
+		Engine:             engine,
+		Identity:           identity,
+		Records:            records,
+		Quotas:             quotas,
+		Writer:             writer,
+		Namespaces:         namespaces,
+		GateSA:             envOr("GATE_SERVICE_ACCOUNT", "system:serviceaccount:weftplane-system:weftplane-gate"),
+		Now:                time.Now,
+		Metrics:            m,
+		DisableEnforcement: !enforced,
+		AnchorFreshness:    anchorFreshness,
 		// C6 (§5.6): decide-time identity re-verification (invariant 4) —
 		// mapped, non-service-account principals carrying the approver or
 		// admin role. User-ref eligibility is exact-match; group refs
@@ -380,9 +518,86 @@ func run(log *slog.Logger) error {
 	// kube liveness probe carries no client cert. Liveness only —
 	// input outages deny with a cause rather than failing health.
 	handler = admission.WithHealthz(handler)
+	var (
+		leaderMu      sync.Mutex
+		leaderErr     error
+		leaderHealthy *metrics.Gauge
+		leaderErrors  *metrics.Counter
+	)
+	setLeaderReadyErr := func(err error) {
+		leaderMu.Lock()
+		leaderErr = err
+		leaderMu.Unlock()
+	}
+	recordLeaderErr := func(err error) {
+		if err != nil {
+			if leaderHealthy != nil {
+				leaderHealthy.Set(0)
+			}
+			if leaderErrors != nil {
+				leaderErrors.Inc()
+			}
+		} else if leaderHealthy != nil {
+			leaderHealthy.Set(1)
+		}
+	}
+	if leaderElection {
+		leaderErr = errors.New("leader election has not completed a lease round yet")
+		leaderHealthy = m.Registry().Gauge("gate_leader_election_healthy", "1 when the latest leader-election lease round succeeded, 0 on failure.", nil)
+		leaderHealthy.Set(0)
+		leaderErrors = m.Registry().Counter("gate_leader_election_errors_total", "Total failed leader-election lease rounds.", nil)
+	}
+	readyChecks := []gate.Check{
+		{
+			Name: "datastore",
+			Check: func(ctx context.Context) error {
+				if p, ok := ledger.(interface{ Ping(context.Context) error }); ok {
+					return p.Ping(ctx)
+				}
+				return nil
+			},
+		},
+		{
+			Name: "policy-set",
+			Check: func(context.Context) error {
+				if engine == nil || engine.PolicySetHash() == "" {
+					return errors.New("compiled policy set not loaded")
+				}
+				return nil
+			},
+		},
+		{
+			Name: "audit-chain",
+			Check: func(ctx context.Context) error {
+				if _, _, err := ledger.Head(); err != nil {
+					return fmt.Errorf("chain head read: %w", err)
+				}
+				if w, ok := ledger.(interface{ ChainWritable(context.Context) error }); ok {
+					return w.ChainWritable(ctx)
+				}
+				return nil
+			},
+		},
+	}
+	if leaderElection {
+		readyChecks = append(readyChecks, gate.Check{
+			Name: "leader-election",
+			Check: func(context.Context) error {
+				leaderMu.Lock()
+				defer leaderMu.Unlock()
+				if leaderErr != nil {
+					return fmt.Errorf("leader election: %w", leaderErr)
+				}
+				return nil
+			},
+		})
+	}
 	opsSrv := &http.Server{
-		Addr:              opsAddr,
-		Handler:           gate.NewHandler(),
+		Addr: opsAddr,
+		Handler: gate.NewHandler(
+			gate.WithMetrics(m.Registry().Handler()),
+			gate.WithReadiness(readyChecks...),
+		),
 		ReadHeaderTimeout: 5 * time.Second,
 		WriteTimeout:      10 * time.Second,
 		IdleTimeout:       120 * time.Second,
@@ -424,22 +639,60 @@ func run(log *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("GATE_APPROVAL_SWEEP_INTERVAL %q is not a duration: %w", sweepEvery, err)
 	}
-	go func() {
-		ticker := time.NewTicker(sweepInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				g.SweepApprovals()
+	// Controllers (approval sweep, event forwarder, anchor/verifier) run
+	// leader-only when leader election is on; every replica still serves
+	// admission and eval.
+	startControllers := func(controllerCtx context.Context) {
+		go func() {
+			ticker := time.NewTicker(sweepInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-controllerCtx.Done():
+					return
+				case <-ticker.C:
+					g.SweepApprovals()
+				}
 			}
+		}()
+		if eventForwarder != nil {
+			go eventForwarder.Run(controllerCtx, eventForwardEvery)
 		}
-	}()
-	if eventForwarder != nil {
-		go eventForwarder.Run(ctx, eventForwardEvery)
+		if anchorRunner != nil {
+			go anchorRunner.Run(controllerCtx)
+		}
 	}
-	log.Info("weftplane-gate listening", "ops", opsAddr, "admission", admitAddr, "tls", haveTLS)
+	if leaderElection {
+		ns := envOr("GATE_LEASE_NAMESPACE", envOr("POD_NAMESPACE", "weftplane-system"))
+		name := envOr("GATE_LEASE_NAME", "weftplane-gate")
+		identity := envOr("GATE_LEASE_IDENTITY", envOr("POD_NAME", hostnameOr("gate")))
+		cfg, err := leaderelection.InClusterConfig(ns, name, identity)
+		if err != nil {
+			return fmt.Errorf("GATE_LEADER_ELECTION=on requires in-cluster credentials: %w", err)
+		}
+		cfg.Log = log
+		cfg.OnError = recordLeaderErr
+		cfg.OnReadiness = setLeaderReadyErr
+		cfg.OnStartedLeading = func(leaderCtx context.Context) {
+			log.Info("acquired leadership; starting controllers", "lease", ns+"/"+name, "identity", identity)
+			startControllers(leaderCtx)
+		}
+		cfg.OnStoppedLeading = func() {
+			log.Warn("lost leadership; controllers stopped", "lease", ns+"/"+name)
+		}
+		go func() {
+			if err := leaderelection.Run(ctx, cfg); err != nil {
+				log.Error("leader election failed", "err", err)
+				wrapped := fmt.Errorf("leader election stopped: %w", err)
+				recordLeaderErr(wrapped)
+				setLeaderReadyErr(wrapped)
+			}
+		}()
+		log.Info("leader election enabled", "lease", ns+"/"+name, "identity", identity)
+	} else {
+		startControllers(ctx)
+	}
+	log.Info("weftplane-gate listening", "ops", opsAddr, "admission", admitAddr, "tls", haveTLS, "enforced", enforced)
 
 	var once sync.Once
 	shutdown := func() {
@@ -475,6 +728,49 @@ func resolveTLSMode(cert, key string) (bool, error) {
 func envOr(key, fallback string) string {
 	if v := os.Getenv(key); v != "" {
 		return v
+	}
+	return fallback
+}
+
+func envBool(key string, fallback bool) (bool, error) {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
+	if v == "" {
+		return fallback, nil
+	}
+	switch v {
+	case "1", "true", "on", "yes":
+		return true, nil
+	case "0", "false", "off", "no":
+		return false, nil
+	default:
+		return false, fmt.Errorf("%s %q is not a boolean", key, v)
+	}
+}
+
+func envDuration(key, fallback string) (time.Duration, error) {
+	raw := envOr(key, fallback)
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("%s %q is not a duration: %w", key, raw, err)
+	}
+	return d, nil
+}
+
+func envInt(key string, fallback int) (int, error) {
+	raw := os.Getenv(key)
+	if raw == "" {
+		return fallback, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("%s %q is not an integer: %w", key, raw, err)
+	}
+	return n, nil
+}
+
+func hostnameOr(fallback string) string {
+	if h, err := os.Hostname(); err == nil && h != "" {
+		return h
 	}
 	return fallback
 }

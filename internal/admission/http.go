@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 
+	"github.com/weftplane/weftplane-gate/internal/anchor"
 	"github.com/weftplane/weftplane-gate/internal/audit"
 	"github.com/weftplane/weftplane-gate/internal/gatev1/gatev1connect"
 	"github.com/weftplane/weftplane-gate/internal/peerctx"
@@ -31,6 +32,7 @@ func Handler(g *Gate, rp ...*runtimepolicy.Server) http.Handler {
 	mux.HandleFunc("POST /v1/eval", g.serveEval)
 	mux.HandleFunc("GET /v1/audit/tail", g.serveTail)
 	mux.HandleFunc("GET /v1/audit/verify", g.serveVerify)
+	mux.HandleFunc("GET /v1/audit/anchors", g.serveAnchors)
 	pattern, h := gatev1connect.NewGateServiceHandler(NewConnectServer(g))
 	mux.Handle(pattern, h)
 	apattern, ah := gatev1connect.NewApprovalServiceHandler(NewApprovalServer(g))
@@ -228,14 +230,27 @@ var advisoryEvalPoints = map[string]bool{
 	audit.EvalDeployPrecheck: true, audit.EvalFleetPreflight: true,
 }
 
+// Core authenticates the end user and forwards the resolved principal over
+// mTLS as sa/core (design-core §3.2); it is the one verified peer allowed to
+// assert an actor other than itself.
+const (
+	corePeerIdentity = "sa/core"
+	corePeerSPIFFE   = "spiffe://weftplane/ns/weftplane/sa/core"
+)
+
+func isCorePeer(peer string) bool {
+	return peer == corePeerIdentity || peer == corePeerSPIFFE
+}
+
 // bindForwardedActor resolves the §6.2 username from the
 // forwarded actor, bound to the verified peer: a header naming a
 // different principal than the client cert refuses — the header is an
 // assertion, the cert is the proof, and identity/quota inputs resolve
-// under whatever name wins. An authenticated peer with no header binds
-// the username itself (the body username is advisory); with no verified
-// peer (no client CA — the surface refuses at startup) the header/body
-// behavior is unchanged. ok is false when the binding refused.
+// under whatever name wins. Only the verified Core proxy peer (sa/core) may
+// forward a principal different from itself. An authenticated peer with no
+// header binds the username itself (the body username is advisory); with
+// no verified peer (no client CA — the surface refuses at startup) the
+// header/body behavior is unchanged. ok is false when the binding refused.
 func bindForwardedActor(ctx context.Context, header, bodyUser string) (string, bool) {
 	username := bodyUser
 	if header != "" {
@@ -245,7 +260,7 @@ func bindForwardedActor(ctx context.Context, header, bodyUser string) (string, b
 	if !ok {
 		return username, true
 	}
-	if header != "" && header != peer {
+	if header != "" && header != peer && !isCorePeer(peer) {
 		return "", false
 	}
 	if header == "" {
@@ -346,6 +361,32 @@ func (g *Gate) serveVerify(w http.ResponseWriter, r *http.Request) {
 		body["errors"] = []string{err.Error()}
 	}
 	writeJSON(w, http.StatusOK, body)
+}
+
+// serveAnchors serves the §4.2 anchor read surface with on-read verification:
+// each anchor's head_hash is checked against the retained decision at
+// head_length (a pruned head reports verifiable=false rather than failing).
+func (g *Gate) serveAnchors(w http.ResponseWriter, r *http.Request) {
+	limit := 20
+	if s := r.URL.Query().Get("limit"); s != "" {
+		parsed, err := strconv.Atoi(s)
+		if err != nil || parsed < 1 || parsed > 100 {
+			writeProblem(w, http.StatusBadRequest, "limit must be an integer between 1 and 100")
+			return
+		}
+		limit = parsed
+	}
+	store, ok := g.Writer.(audit.ChainLedger)
+	if !ok {
+		writeProblem(w, http.StatusNotImplemented, "decision store does not support audit anchors")
+		return
+	}
+	anchors, err := anchor.List(store, limit)
+	if err != nil {
+		writeProblem(w, http.StatusInternalServerError, "audit anchor read failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"anchors": anchors})
 }
 
 // specDigest probes the CR spec for the artifact digest (§4.6: the pin

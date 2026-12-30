@@ -30,6 +30,10 @@ type Store struct {
 	decisions []*Decision
 	byID      map[string]*Decision
 	head      []byte // entry_hash of the last append; GenesisHash when empty
+	headID    string
+	anchors   []*Anchor
+	prunedLen int64
+	prunedHsh []byte
 }
 
 // NewStore returns an empty chain rooted at GenesisHash.
@@ -81,6 +85,7 @@ func (s *Store) Append(d *Decision) error {
 	s.decisions = append(s.decisions, d)
 	s.byID[d.ID] = d
 	s.head = append([]byte(nil), d.EntryHash...)
+	s.headID = d.ID
 	return nil
 }
 
@@ -148,10 +153,16 @@ func (s *Store) Complete(id string, outcome string, voidReason string) error {
 
 // Verify recomputes every entry hash and the prev_hash linkage. It returns
 // an error naming the first corrupted row; nil means the chain is intact.
+// After retention pruning the expected chain root is the recorded prune
+// boundary hash instead of GenesisHash.
 func (s *Store) Verify() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	prev := append([]byte(nil), GenesisHash...)
+	return s.verifyLocked()
+}
+
+func (s *Store) verifyLocked() error {
+	prev := append([]byte(nil), s.rootHash()...)
 	for i, d := range s.decisions {
 		if !bytes.Equal(d.PrevHash, prev) {
 			return fmt.Errorf("audit: row %d prev_hash does not link", i)
@@ -166,6 +177,13 @@ func (s *Store) Verify() error {
 		prev = append(prev[:0], d.EntryHash...)
 	}
 	return nil
+}
+
+func (s *Store) rootHash() []byte {
+	if s.prunedLen > 0 && len(s.prunedHsh) == sha256.Size {
+		return s.prunedHsh
+	}
+	return GenesisHash
 }
 
 // Tail returns the last n decisions (oldest first) for the read API.
@@ -223,11 +241,16 @@ func (s *Store) ByID(id string) (*Decision, error) {
 	return d, nil
 }
 
-// Head returns the current chain head hash and length (§4.2 anchoring).
+// Head returns the current chain head hash and cumulative length (including
+// rows removed by retention pruning) (§4.2 anchoring).
 func (s *Store) Head() (hash []byte, length int, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return append([]byte(nil), s.head...), len(s.decisions), nil
+	h := s.head
+	if len(s.decisions) == 0 && s.prunedLen > 0 {
+		h = s.rootHash()
+	}
+	return append([]byte(nil), h...), len(s.decisions) + int(s.prunedLen), nil
 }
 
 // Chain is the read side the ops surface serves (Tail/Head/Verify) —

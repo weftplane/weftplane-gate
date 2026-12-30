@@ -98,6 +98,11 @@ type Inputs struct {
 	Artifact Artifact
 	Quota    Quota
 	Now      time.Time
+	// EvalPoint is the advisory/authoritative evaluation point (§6.2).
+	// Publish pre-checks evaluate publish-point pack rules only: the
+	// admission baseline invariants (CR digest pin, Registry publish-state,
+	// deploy visibility) describe an existing CR/artifact.
+	EvalPoint string
 
 	// VerifyResult is the Gate-local verification of Artifact.Digest;
 	// ReferralResults are keyed by resolved digest (§5.8.6).

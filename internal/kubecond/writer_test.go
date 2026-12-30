@@ -543,6 +543,70 @@ func TestStampCarriesTopLevelObservedGeneration(t *testing.T) {
 	}
 }
 
+// The AgentRelease CRD requires status.revision and status.appliedFleetRevision
+// on every status write (§5.6) — a fresh CR with an empty status 422s the PUT
+// unless the splice seeds the pair. Seeding must not overwrite values the
+// operator already wrote.
+func TestAgentReleaseStatusSeedsRequiredRevisions(t *testing.T) {
+	raw := `{"apiVersion":"agents.weftplane.io/v1alpha1","kind":"AgentRelease","metadata":{"name":"one","namespace":"ai-agents","generation":3,"resourceVersion":"100"},"spec":{},"status":{}}`
+	f := newFakeAPI(t, raw)
+	w := f.writer()
+	if err := w.stamp(stampOp{kind: "AgentRelease", ns: "ai-agents", name: "one", want: Condition{
+		Type: ConditionType, Status: "False", Reason: ReasonPending, Message: "m",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	var body struct {
+		Status map[string]json.RawMessage `json:"status"`
+	}
+	if err := json.Unmarshal([]byte(f.puts[0]), &body); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(body.Status["revision"]); got != "3" {
+		t.Fatalf("status.revision = %s, want the live generation 3", got)
+	}
+	if got := string(body.Status["appliedFleetRevision"]); got != "0" {
+		t.Fatalf("status.appliedFleetRevision = %s, want 0", got)
+	}
+
+	existing := `{"apiVersion":"agents.weftplane.io/v1alpha1","kind":"AgentRelease","metadata":{"name":"one","namespace":"ai-agents","generation":4,"resourceVersion":"101"},"spec":{},"status":{"observedGeneration":3,"revision":7,"appliedFleetRevision":2,"conditions":[]}}`
+	f2 := newFakeAPI(t, existing)
+	w2 := f2.writer()
+	if err := w2.stamp(stampOp{kind: "AgentRelease", ns: "ai-agents", name: "one", want: Condition{
+		Type: ConditionType, Status: "False", Reason: ReasonPending, Message: "m",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	var body2 struct {
+		Status map[string]json.RawMessage `json:"status"`
+	}
+	if err := json.Unmarshal([]byte(f2.puts[0]), &body2); err != nil {
+		t.Fatal(err)
+	}
+	if string(body2.Status["revision"]) != "7" || string(body2.Status["appliedFleetRevision"]) != "2" {
+		t.Fatalf("existing revisions overwritten: revision=%s appliedFleetRevision=%s", body2.Status["revision"], body2.Status["appliedFleetRevision"])
+	}
+
+	out, err := w.spliceCondition([]byte(`{"apiVersion":"agents.weftplane.io/v1alpha1","kind":"AgentDefinition","metadata":{"name":"d","namespace":"ai-agents","generation":2},"status":{}}`), "AgentDefinition", Condition{
+		Type: ConditionType, Status: "True", Reason: ReasonAllowed, Message: "m",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var other struct {
+		Status map[string]any `json:"status"`
+	}
+	if err := json.Unmarshal(out, &other); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := other.Status["revision"]; ok {
+		t.Fatalf("AgentDefinition status must not be seeded with revision: %v", other.Status)
+	}
+	if _, ok := other.Status["appliedFleetRevision"]; ok {
+		t.Fatalf("AgentDefinition status must not be seeded with appliedFleetRevision: %v", other.Status)
+	}
+}
+
 func TestInClusterRequiresEnv(t *testing.T) {
 	t.Setenv("KUBERNETES_SERVICE_HOST", "")
 	t.Setenv("KUBERNETES_SERVICE_PORT_HTTPS", "")

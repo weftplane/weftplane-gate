@@ -32,6 +32,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/weftplane/weftplane-gate/internal/audit"
@@ -77,6 +78,15 @@ type Writer struct {
 	createAttempts   int
 	conflictAttempts int
 	retryWait        time.Duration
+	lastLagNanos     atomic.Int64
+}
+
+// LastLagSeconds reports the latency of the most recently landed condition
+// stamp write (GET → status PUT, including bounded retries) for
+// gate_condition_write_lag_seconds; zero before the first successful write.
+// It is stamp-write latency, not end-to-end decision-to-condition lag.
+func (w *Writer) LastLagSeconds() float64 {
+	return float64(w.lastLagNanos.Load()) / float64(time.Second)
 }
 
 // New points the writer at an API server. caPEM may be empty only when the
@@ -209,10 +219,13 @@ const maxResponseBytes = 2 << 20
 // approval record for the park verbs — hence the noun-neutral wording.
 func (w *Writer) async(op stampOp) {
 	go func() {
+		start := w.now()
 		if err := w.stamp(op); err != nil {
 			w.log.Warn("condition stamp failed; missed-stamp window (the recorded verdict remains fail-closed)",
 				"kind", op.kind, "namespace", op.ns, "name", op.name, "reason", op.want.Reason, "err", err)
+			return
 		}
+		w.lastLagNanos.Store(w.now().Sub(start).Nanoseconds())
 	}()
 }
 
@@ -268,7 +281,7 @@ func (w *Writer) stamp(op stampOp) error {
 				return nil
 			}
 		}
-		next, err := w.spliceCondition(obj, op.want)
+		next, err := w.spliceCondition(obj, op.kind, op.want)
 		if err != nil {
 			return err
 		}
@@ -391,7 +404,7 @@ func truncate(b []byte) string {
 // the object; observedGeneration rides metadata.generation of the live
 // read. Upsert semantics mirror meta.SetStatusCondition: lastTransitionTime
 // moves only when Status changes; foreign conditions are preserved.
-func (w *Writer) spliceCondition(obj []byte, want Condition) ([]byte, error) {
+func (w *Writer) spliceCondition(obj []byte, kind string, want Condition) ([]byte, error) {
 	dec := json.NewDecoder(bytes.NewReader(obj))
 	dec.UseNumber()
 	var generic map[string]any
@@ -419,6 +432,23 @@ func (w *Writer) spliceCondition(obj []byte, want Condition) ([]byte, error) {
 	}
 	conds, _ := status["conditions"].([]any)
 
+	// AgentRelease status requires revision and appliedFleetRevision on every
+	// status write (§5.6); a freshly created CR reaches the writer with an
+	// empty status, so seed the missing pair from the live generation — the
+	// same floor the operator's maintainRevisions writes. Other kinds prune
+	// unknown status fields server-side.
+	seeded := false
+	if kind == "AgentRelease" {
+		if _, ok := status["revision"]; !ok {
+			status["revision"] = gen
+			seeded = true
+		}
+		if _, ok := status["appliedFleetRevision"]; !ok {
+			status["appliedFleetRevision"] = 0
+			seeded = true
+		}
+	}
+
 	now := w.now().UTC().Format(time.RFC3339)
 	var found map[string]any
 	for _, c := range conds {
@@ -437,7 +467,7 @@ func (w *Writer) spliceCondition(obj []byte, want Condition) ([]byte, error) {
 			"lastTransitionTime": now,
 		})
 	} else {
-		changed := false
+		changed := seeded
 		if found["status"] != want.Status {
 			found["lastTransitionTime"] = now
 			changed = true

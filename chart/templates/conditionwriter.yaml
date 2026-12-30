@@ -1,7 +1,8 @@
-{{- if or .Values.conditionWriter.enabled .Values.namespaceClass.enabled }}
-{{- /* Service account shared by the in-cluster writers: the §6.4
-condition writer and (OQ-studio-10) the namespace-class reader. Created
-when either is enabled; each feature's RBAC is guarded separately. */}}
+{{- if or .Values.conditionWriter.enabled .Values.namespaceClass.enabled .Values.sandboxRuns.enabled .Values.leaderElection.enabled }}
+{{- /* Service account shared by the in-cluster writers and controller
+surface: the §6.4 condition writer, the namespace-class reader, the
+SandboxRun resolver, and the leader-election Lease client. Created when
+any of them is enabled; each feature's RBAC is guarded separately. */}}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -12,10 +13,13 @@ metadata:
 {{- if .Values.conditionWriter.enabled }}
 {{- /* The §6.4 condition writer's RBAC: a ClusterRole scoped to the three
 matched kinds (read-only GET on the main resources for the RMW splice,
-writes on the status subresources only), bound per-namespace — the writer
-operates on whatever namespace the evaluation's subject names, so the
-RoleBindings are the configuration surface (a park outside them is a
-logged missed stamp, not a crash). */}}
+writes on the status subresources only), bound per-namespace. The writer
+operates on whatever namespace the evaluation's subject names; an empty
+`namespaces` list defaults to the release namespace so a default install
+is bound out of the box, a non-empty list overrides it (deduped), and
+clusterScoped binds cluster-wide instead. A park outside the bound set is
+a logged missed stamp, not a crash. */}}
+{{- $namespaces := .Values.conditionWriter.namespaces | default (list .Release.Namespace) | uniq }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -59,7 +63,7 @@ roleRef:
   kind: ClusterRole
   name: {{ include "weftplane-gate.fullname" . }}-condition-writer
 {{- else }}
-{{- range .Values.conditionWriter.namespaces }}
+{{- range $namespaces }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

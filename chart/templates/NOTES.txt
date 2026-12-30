@@ -1,4 +1,10 @@
-{{- if and .Values.webhook.enabled (not .Values.tls.secretName) }}
+{{- if not .Values.enforced }}
+WARNING: gate.enforced=false — Gate is running in advisory (Gate-lite) mode.
+
+Binding admission verdicts are recorded with would_decision but always
+allowed, and no ValidatingWebhookConfiguration is rendered. This is intended
+for standalone installs only; do not use it on a production cluster.
+{{- else if and .Values.webhook.enabled (not .Values.tls.secretName) }}
 WARNING: webhook.enabled=true but tls.secretName is empty.
 
 No ValidatingWebhookConfiguration was rendered: writes to agentreleases,
@@ -25,3 +31,25 @@ Weftplane Gate is installed with admission enforcement DISABLED
 (webhook.enabled=false). Matched CR writes are not policy-gated; ensure
 admission is wired out-of-band if that is not intended.
 {{- end }}
+
+Operational endpoints (ops port {{ .Values.opsPort }}): /healthz, /readyz,
+/metrics. Scrape gate_* Prometheus metrics from
+http://{{ include "weftplane-gate.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.opsPort }}/metrics.
+
+{{- if .Values.anchor.enabled }}
+Audit anchoring is enabled. {{ if .Values.anchor.sink.url }}Sink: {{ .Values.anchor.sink.url }}{{ else }}Sink file: {{ .Values.anchor.sink.filePath }} ({{ if .Values.anchor.persistence.existingClaim }}PVC {{ .Values.anchor.persistence.existingClaim }}, pod fsGroup {{ default "unset" .Values.anchor.persistence.fsGroup }}{{ else }}emptyDir — non-durable across pod reschedule; supply anchor.persistence.existingClaim or an HTTPS sink{{ end }}){{ end }}.
+Nightly anchor interval {{ .Values.anchor.interval }}; hourly tail verification and weekly full scan; grace window {{ .Values.anchor.grace }} (bounded at 24h — stale anchors fail admission closed).
+{{- else }}
+WARNING: anchor.enabled=false. No audit anchors are published and anchor freshness is not enforced; design-gate §4.2 expects nightly anchoring and bounded grace verification.
+{{- end }}
+
+{{- if .Values.leaderElection.enabled }}
+Leader election is enabled (Lease {{ default .Release.Namespace .Values.leaderElection.namespace }}/{{ .Values.leaderElection.leaseName }}); every replica serves admission and the lease holder runs controllers. Lease-round failures surface immediately on gate_leader_election_healthy / gate_leader_election_errors_total; /readyz (leader-election check) fails after 3 consecutive failed rounds or failures past the renew deadline, so a single transient failure does not flip readiness.
+{{- else }}
+Leader election is disabled: every replica runs the sweepers, event forwarder, and anchor runner. Use a single replica to avoid duplicate work.
+{{- end }}
+
+Retention default is {{ .Values.retention.months }} months; deletion is NOT automatic. Run an explicit retention pass (dry-run by default; add --apply to delete):
+  kubectl -n {{ .Release.Namespace }} exec deploy/{{ include "weftplane-gate.fullname" . }} -- /weftplane-gate-retention --months {{ .Values.retention.months }} --before <RFC3339-past-cutoff>
+Apply requires GATE_CORE_URL on the pod so the retention event is audited in Core's chain (see chart/README.md).
+Database upgrades: manual admin action is required for least-privilege, external, or pre-provisioned databases — apply migrations/001_gate_schema.sql with a database admin role before upgrading Gate so Gate's role receives schema/table/sequence grants (the chart does not run migrations). Default umbrella installs already create schema gate owned by wp_gate and let it self-migrate (see chart/README.md).

@@ -77,15 +77,20 @@ func (e *Engine) Evaluate(in *Inputs) (*Result, error) {
 
 	// Baseline first (§5.2): a baseline denial decides; pack evaluation
 	// is skipped (the decision record names the baseline causes). Baseline
-	// is the safety floor and reports critical severity.
-	if denials := EvaluateBaseline(in); len(denials) > 0 {
-		res.Decision = audit.DecisionDeny
-		res.Severity = "critical"
-		res.Baseline = denials
-		for _, d := range denials {
-			res.RuleIDs = append(res.RuleIDs, d.RuleID)
+	// is the safety floor and reports critical severity. Publish pre-checks
+	// (§6.2) evaluate publish-point packs against an artifact that does not
+	// yet exist, so the admission baseline invariants do not apply there;
+	// the default-deny backstop still stands.
+	if in.EvalPoint != audit.EvalPublish {
+		if denials := EvaluateBaseline(in); len(denials) > 0 {
+			res.Decision = audit.DecisionDeny
+			res.Severity = "critical"
+			res.Baseline = denials
+			for _, d := range denials {
+				res.RuleIDs = append(res.RuleIDs, d.RuleID)
+			}
+			return res, nil
 		}
-		return res, nil
 	}
 
 	vars, err := in.vars()

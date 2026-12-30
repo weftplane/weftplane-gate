@@ -833,6 +833,122 @@ func TestEvalActorBindsToPeer(t *testing.T) {
 	}
 }
 
+// TestEvalCorePeerForwardsActor pins the Core-proxy exception: the verified
+// sa/core peer (CN or SPIFFE URI) authenticates the end user and forwards the
+// resolved principal, so a header naming another principal resolves that
+// principal's identity. Every other verified peer keeps the strict binding.
+func TestEvalCorePeerForwardsActor(t *testing.T) {
+	post := func(t *testing.T, peer string) (int, []*audit.Decision) {
+		t.Helper()
+		g, store, _, _ := testGate(t)
+		srv := httptest.NewServer(withPeer(Handler(g), peer))
+		t.Cleanup(srv.Close)
+		body, _ := json.Marshal(evalRequest{
+			EvalPoint: audit.EvalPublish, Username: "ignored-body", Kind: "AgentRelease",
+			Repo: testRepo, Digest: testDigest, SpecDigest: testDigest,
+		})
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/eval", bytes.NewReader(body))
+		req.Header.Set("X-Weftplane-Actor-Id", "alice")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode, mustTail(t, store, 10)
+	}
+
+	for _, peer := range []string{"sa/core", "spiffe://weftplane/ns/weftplane/sa/core"} {
+		t.Run(peer, func(t *testing.T) {
+			code, rows := post(t, peer)
+			if code != http.StatusOK {
+				t.Fatalf("Core peer forwarded eval: want 200, got %d", code)
+			}
+			if len(rows) != 1 || rows[0].PrincipalID != "0192principal" {
+				t.Fatalf("eval must resolve the forwarded actor's identity, got %+v", rows)
+			}
+		})
+	}
+
+	code, rows := post(t, "sa/gate")
+	if code != http.StatusUnauthorized {
+		t.Fatalf("non-Core peer mismatch: want 401, got %d", code)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("refused evals record nothing, got %d rows", len(rows))
+	}
+}
+
+// TestEvalPublishSkipsAdmissionBaseline pins the §6.2 publish pre-check:
+// publish-point packs evaluate against an artifact that does not exist yet,
+// so the admission baseline invariants (CR digest pin, Registry publish
+// state, deploy visibility, k8s identity mapping) do not block it. The
+// default-deny backstop still refuses when no publish rule matches.
+func TestEvalPublishSkipsAdmissionBaseline(t *testing.T) {
+	const actor = "01a2a41b-6754-7000-91e7-b1b50e6dfdec"
+	newGate := func(t *testing.T, rules []policy.Rule) (*Gate, *audit.Store) {
+		t.Helper()
+		engine, err := policy.NewEngine([]policy.Pack{{Name: "publish-test", Mode: policy.ModeHard, Rules: rules}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		store := audit.NewStore()
+		return &Gate{
+			Engine: engine, Identity: NewStubIdentity(nil), Records: NewStubRecords(nil),
+			Quotas: &StubQuota{}, Verifier: &stubVerifier{res: map[string]verify.Result{}},
+			Writer: store, GateSA: "system:serviceaccount:weftplane-system:weftplane-gate",
+			Now: func() time.Time { tt, _ := time.Parse(time.RFC3339, testNow); return tt },
+		}, store
+	}
+	post := func(t *testing.T, g *Gate) (*evalResponse, int) {
+		t.Helper()
+		srv := httptest.NewServer(withPeer(Handler(g), "sa/core"))
+		t.Cleanup(srv.Close)
+		body, _ := json.Marshal(evalRequest{
+			EvalPoint: audit.EvalPublish, Username: actor, Kind: "Artifact",
+			Name: "e2e-agent", Workspace: "default", SpecDigest: testDigest, Digest: testDigest,
+			Object: json.RawMessage(`{"type":"agent","name":"e2e-agent","version":"0.1.0","descriptorDigest":"` + testDigest + `"}`),
+		})
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/eval", bytes.NewReader(body))
+		req.Header.Set("X-Weftplane-Actor-Id", actor)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out evalResponse
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		return &out, resp.StatusCode
+	}
+
+	t.Run("publish rule allows", func(t *testing.T) {
+		g, store := newGate(t, []policy.Rule{{
+			ID: "publish.allow.artifacts", Expression: `request.kind == "Artifact"`,
+			Action: policy.ActionAllow, Severity: "info",
+		}})
+		out, code := post(t, g)
+		if code != http.StatusOK || out.Decision != audit.DecisionAllow {
+			t.Fatalf("publish eval: want 200 allow, got %d %+v", code, out)
+		}
+		rows := mustTail(t, store, 10)
+		if len(rows) != 1 || rows[0].PrincipalID != actor || rows[0].WorkspaceID != "default" {
+			t.Fatalf("publish decision row = %+v", rows)
+		}
+	})
+
+	t.Run("no published rule default-denies", func(t *testing.T) {
+		g, _ := newGate(t, nil)
+		out, code := post(t, g)
+		if code != http.StatusOK || out.Decision != audit.DecisionDeny {
+			t.Fatalf("publish eval without rule: want 200 deny, got %d %+v", code, out)
+		}
+		if len(out.RuleIDs) != 1 || out.RuleIDs[0] != policy.RuleDefaultDeny {
+			t.Fatalf("default-deny backstop: got ruleIds %v", out.RuleIDs)
+		}
+	})
+}
+
 // TestEvalPrincipallessLeafRefuses drives the G-1 rider end-to-end: a
 // chain that verifies but names no principal (no URI SAN, no CN) passes
 // the wrapper ONLY for the cert-less webhook — the eval surface refuses

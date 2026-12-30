@@ -1,4 +1,38 @@
-replicaCount: 1
+# T1+: two replicas, PDB minAvailable 1 (design-gate §7.2, §9); controllers
+# are leader-elected, the webhook is served by every replica.
+replicaCount: 2
+
+# §7.2/§9 high-availability controls. Leader election separates background
+# controllers (approval sweep, event forwarder, anchor/verifier) onto the
+# lease holder while every replica serves admission.
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+# T3 HPA on admission load. CPU is the baseline signal; the latency metric
+# path (gate_admission_duration_seconds via prometheus-adapter) is opt-in.
+# Leave replicas to replicaCount unless enabled.
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+  admissionLatency:
+    enabled: false
+    metricName: gate_admission_duration_seconds
+    targetAverageValue: "500m"
+
+leaderElection:
+  enabled: true
+  # Lease lives in the release namespace; identity defaults to the pod name.
+  leaseName: weftplane-gate
+  namespace: ""
+
+# gate.enforced=false (§3.2, §7.3): binding admissions evaluate and record
+# advisory rows with would_decision but always allow; the process prints a
+# SECURITY WARNING at boot. Standalone installs only — the chart also skips
+# rendering the ValidatingWebhookConfiguration when false.
+enforced: true
 
 image:
   repository: ghcr.io/weftplane/weftplane-gate
@@ -34,10 +68,10 @@ tls:
   clientCAKey: ""
 
 # §5.1 ValidatingWebhookConfiguration. Rendered only when tls.secretName is
-# also set: the webhook must be reachable over TLS with a pinned caBundle,
-# so a plaintext-9443 dev install gets no VWC (a Fail policy against an
-# unreachable webhook would deny every matched write). false is the escape
-# hatch for installs that wire admission out-of-band.
+# also set and enforced=true: the webhook must be reachable over TLS with a
+# pinned caBundle, so a plaintext-9443 dev install gets no VWC (a Fail policy
+# against an unreachable webhook would deny every matched write).
+# false is the escape hatch for installs that wire admission out-of-band.
 webhook:
   enabled: true
 
@@ -129,17 +163,57 @@ postgres:
   existingSecret: ""
   secretKey: url
 
+# §4.2 nightly audit anchoring + hourly tail / weekly full verification
+# (design-gate §4.2, §6.8). The runner lives on the leader-elected replica.
+# The external sink is append-only and one of:
+#   - anchor.sink.url: HTTPS append endpoint (POST JSON; receipt stored)
+#   - anchor.sink.filePath: local append-only file (mounted from
+#     anchor.persistence.existingClaim when set, else an emptyDir — use a
+#     PVC or HTTPS sink for durable, write-once anchoring).
+# Freshness grace after the nightly interval (default 2h => 26h alert shape,
+# matching gate_audit_chain_head_age > 26h); bounded at 24h by the code.
+# Past interval+grace admission fails closed until a fresh anchor verifies.
+anchor:
+  enabled: true
+  sink:
+    url: ""
+    # Optional Secret carrying the bearer token for sink.url (key tokenSecretKey).
+    tokenSecretName: ""
+    tokenSecretKey: token
+    filePath: /var/lib/weftplane-gate/anchors/anchors.jsonl
+  persistence:
+    # Existing PVC mounted at the file sink's directory. Empty uses emptyDir.
+    existingClaim: ""
+    # Pod fsGroup applied to the file-sink volume so UID 65532 can write
+    # (0 leaves fsGroup unset; use the volume's provisioned group if overridden).
+    fsGroup: 65532
+  interval: 24h
+  retryInterval: 15m
+  grace: 2h
+verifier:
+  tailInterval: 1h
+  tailSize: 10000
+  fullInterval: 168h
+
+# §4.2 retention: default 24 months. Deletion is never a silent job — the
+# chart does not create a CronJob; run /weftplane-gate-retention --apply
+# explicitly (see chart/README.md). Dry-run is the default.
+retention:
+  months: 24
+
 # §7.5 default-deny NetworkPolicy for the gate pod (G-2): 9443 ingress is
 # limited to kube-apiserver (the cert-less webhook) plus the mTLS peers —
 # the release namespace by default (Core/Gateway/Console call the eval,
-# approval, and policy surfaces) and allowedPeerNamespaces — and 8081 to
-# the kubelet probes. Egress: 443/9443/5432 (registry, Core, Postgres)
-# and cluster DNS. registryPodPorts are the registry's POD ports —
-# policies match POST-DNAT, so a ClusterIP svc call surfaces the backing
-# pod's port, not 443 — and it is a LIST because the registry serves two
-# legs on different pod ports: the C2 records service (dev: registry:8080)
-# and the OCI digest-pull backend (dev: weftplane-oci, pod 5000). A
-# missing port makes Record() fail-closed-deny = total admission outage.
+# approval, and policy surfaces) and allowedPeerNamespaces — and 8081 is
+# admitted from opsIngressCIDR (default any source: kubelet probes and
+# Prometheus scrapers; pin it per cluster or to your monitoring CIDR). Egress:
+# 443/9443/5432 (registry, Core, Postgres) and cluster DNS.
+# registryPodPorts are the registry's POD ports — policies match POST-DNAT,
+# so a ClusterIP svc call surfaces the backing pod's port, not 443 — and
+# it is a LIST because the registry serves two legs on different pod ports:
+# the C2 records service (dev: registry:8080) and the OCI digest-pull backend
+# (dev: weftplane-oci, pod 5000). A missing port makes Record()
+# fail-closed-deny = total admission outage.
 # apiserverPodPorts is the same story for the default/kubernetes service:
 # its endpoint is the host-network kube-apiserver, so a pod's GET to the
 # ClusterIP surfaces nodeIP:6443 after DNAT — 443 alone never matches and
@@ -148,10 +222,12 @@ postgres:
 # bare probe pods; adding 6443 flipped it both directions). A missing port
 # silently degrades in.Sandbox to fail-closed non-sandbox — the sandbox
 # compile trigger never fires.
-# apiserverIngressCIDR/allowEgressCIDR default wide — pin per cluster.
+# apiserverIngressCIDR/opsIngressCIDR/allowEgressCIDR default wide — pin per
+# cluster.
 networkPolicy:
   enabled: true
   apiserverIngressCIDR: 0.0.0.0/0
+  opsIngressCIDR: 0.0.0.0/0
   allowReleaseNamespace: true
   allowedPeerNamespaces: []
   registryPodPorts: [5000, 8080]
@@ -162,9 +238,12 @@ networkPolicy:
 # operator CRs post-admission. ON by default — writer-off plus a
 # require-approval verdict parks forever (fail-closed by design).
 # enabled creates the service account + ClusterRole and mounts
-# the SA token (automount); namespaces
-# lists where the per-namespace RoleBindings grant the status-subresource
-# writes — a park outside them is a logged missed stamp, never a crash.
+# the SA token (automount); namespaces lists where the per-namespace
+# RoleBindings grant the status-subresource writes. Empty (the default)
+# falls back to the release namespace, so a default install binds the
+# writer there; a non-empty list overrides it (duplicates are deduped).
+# A park outside the bound namespaces is a logged missed stamp, never a
+# crash.
 conditionWriter:
   enabled: true
   namespaces: []

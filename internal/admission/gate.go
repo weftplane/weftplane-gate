@@ -24,6 +24,7 @@ import (
 	"github.com/weftplane/weftplane-gate/internal/approval"
 	"github.com/weftplane/weftplane-gate/internal/audit"
 	"github.com/weftplane/weftplane-gate/internal/kubecond"
+	"github.com/weftplane/weftplane-gate/internal/metrics"
 	"github.com/weftplane/weftplane-gate/internal/policy"
 	"github.com/weftplane/weftplane-gate/internal/runtimepolicy"
 	"github.com/weftplane/weftplane-gate/internal/verify"
@@ -115,6 +116,18 @@ type Gate struct {
 
 	// GateSA is Gate's own service account (self-write short-circuit, §5.1).
 	GateSA string
+
+	// DisableEnforcement is gate.enforced=false (§3.2, §7.3): binding
+	// admissions evaluate and record advisory rows with would_decision but
+	// always allow. main prints a loud security warning when set.
+	DisableEnforcement bool
+
+	// AnchorFreshness fails admission closed when the audit head has been
+	// unanchored past the bounded grace window (§4.2). Nil disables the check.
+	AnchorFreshness func() error
+
+	// Metrics is the optional §9 metric set (nil in tests/local dev).
+	Metrics *metrics.Gate
 }
 
 // Evaluation is the trimmed input for one evaluation, shared by the webhook
@@ -139,6 +152,25 @@ type Evaluation struct {
 	Object     json.RawMessage
 }
 
+// deleting reports whether the reviewed object carries metadata.deletionTimestamp.
+// Deleting a finalized CR is an UPDATE through the webhook: admission still
+// evaluates it, but the CR is gone before an async condition stamp can land, so
+// stamps are skipped instead of logging a spurious missed-stamp window.
+func (ev *Evaluation) deleting() bool {
+	if len(ev.Object) == 0 {
+		return false
+	}
+	var m struct {
+		Metadata struct {
+			DeletionTimestamp *string `json:"deletionTimestamp"`
+		} `json:"metadata"`
+	}
+	if err := json.Unmarshal(ev.Object, &m); err != nil {
+		return false
+	}
+	return m.Metadata.DeletionTimestamp != nil && *m.Metadata.DeletionTimestamp != ""
+}
+
 // Verdict is the outcome of one run: the decision plus everything the two
 // response surfaces need.
 type Verdict struct {
@@ -146,6 +178,7 @@ type Verdict struct {
 	RuleIDs       []string
 	WouldDecision string
 	WouldRuleIDs  []string
+	WouldReason   string
 	Reason        string
 	Severity      string
 	Message       string
@@ -158,10 +191,35 @@ type Verdict struct {
 // record advisory rows; a dry-run admission (ev.DryRun) skips every write
 // (row, approval bind, condition stamp, runtime-doc compile) and answers
 // with the evaluated verdict alone.
-func (g *Gate) run(ctx context.Context, ev *Evaluation) (*Verdict, error) {
+func (g *Gate) run(ctx context.Context, ev *Evaluation) (verdict *Verdict, err error) {
+	started := time.Now()
+	binding := !ev.Advisory
 	if g.Now == nil {
 		g.Now = time.Now
 	}
+	defer func() {
+		if g.Metrics == nil || (verdict != nil && verdict.Reason == ReasonSelfWrite) {
+			return
+		}
+		if binding {
+			g.Metrics.ObserveAdmission(time.Since(started))
+		}
+		if verdict == nil {
+			return
+		}
+		if verdict.WouldReason != "" {
+			g.Metrics.RecordDecision("would-"+verdict.WouldDecision, ev.EvalPoint, verdict.WouldRuleIDs, verdict.WouldReason)
+			return
+		}
+		if ev.Advisory {
+			g.Metrics.RecordDecision("would-"+verdict.Decision, ev.EvalPoint, verdict.RuleIDs, verdict.Reason)
+		} else {
+			g.Metrics.RecordDecision(verdict.Decision, ev.EvalPoint, verdict.RuleIDs, verdict.Reason)
+		}
+		if verdict.WouldDecision != "" {
+			g.Metrics.RecordDecision("would-"+verdict.WouldDecision, ev.EvalPoint, verdict.WouldRuleIDs, wouldReasonFor(verdict.WouldDecision))
+		}
+	}()
 	// Every verdict is written ahead, and the ledger requires a
 	// request_id (§5.5): mint one when the caller omitted it.
 	if ev.RequestID == "" {
@@ -183,6 +241,33 @@ func (g *Gate) run(ctx context.Context, ev *Evaluation) (*Verdict, error) {
 		return &Verdict{Decision: audit.DecisionAllow, Reason: ReasonSelfWrite, Message: "self-write short-circuit"}, nil
 	}
 
+	// §4.2 anchoring freshness: an unanchored head past the bounded grace
+	// window fails binding admission closed (the audit chain is no longer
+	// externally verifiable).
+	if g.AnchorFreshness != nil && !ev.Advisory {
+		if err := g.AnchorFreshness(); err != nil {
+			v := &Verdict{
+				Decision:      audit.DecisionDeny,
+				RuleIDs:       []string{},
+				Reason:        audit.ReasonFailClosedAudit,
+				Severity:      "critical",
+				Message:       "audit chain unanchored beyond grace window: " + err.Error(),
+				PolicySetHash: g.Engine.PolicySetHash(),
+			}
+			g.enforce(ev, v)
+			if ev.DryRun {
+				return v, nil
+			}
+			id, rerr := g.recordDenied(ev, v, map[string]any{"anchorFreshness": err.Error()})
+			if rerr != nil {
+				return &Verdict{Decision: audit.DecisionDeny, Reason: audit.ReasonFailClosedAudit, Severity: "critical",
+					Message: "audit write failed; denying fail-closed (S2.7)"}, nil
+			}
+			v.DecisionID = id
+			return v, nil
+		}
+	}
+
 	// One shared budget for the sequential input fan-in (see evalBudget).
 	evalCtx, cancelEval := context.WithTimeout(ctx, evalBudget)
 	defer cancelEval()
@@ -197,7 +282,8 @@ func (g *Gate) run(ctx context.Context, ev *Evaluation) (*Verdict, error) {
 			SpecDigest: ev.SpecDigest,
 			Object:     ev.Object,
 		},
-		Now: g.Now(),
+		Now:       g.Now(),
+		EvalPoint: ev.EvalPoint,
 	}
 
 	// (1) identity. Failure denies fail-closed-inputs.
@@ -209,8 +295,12 @@ func (g *Gate) run(ctx context.Context, ev *Evaluation) (*Verdict, error) {
 	}
 	in.Identity = identity
 	// The workspace comes from the identity mapping —
-	// the webhook path carries none.
-	ev.Workspace = identity.Workspace
+	// the webhook path carries none. Publish pre-checks from Core carry the
+	// workspace name and the actor is a Core principal, not a k8s principal,
+	// so an unmapped identity keeps the supplied workspace for the record.
+	if identity.Workspace != "" {
+		ev.Workspace = identity.Workspace
+	}
 
 	// (OQ-studio-10) Namespace-class resolution: the sandbox class comes
 	// from the operator's label on the live Namespace object — never from
@@ -272,6 +362,16 @@ func (g *Gate) run(ctx context.Context, ev *Evaluation) (*Verdict, error) {
 	}
 	in.Quota = quota
 
+	if g.Metrics != nil {
+		if !digestless {
+			g.Metrics.SetInputStaleness("registry", float64(record.StaleSeconds))
+			if cr, ok := g.Records.(interface{ CacheHitRatio() float64 }); ok {
+				g.Metrics.SetPublishStateCacheHitRatio(cr.CacheHitRatio())
+			}
+		}
+		g.Metrics.SetInputStaleness("quota", float64(quota.StaleSeconds))
+	}
+
 	// (4) Gate-local verification (§5.8) — the authoritative signature
 	// path; Registry cosignStatus rides along as corroborating evidence.
 	// Skipped for digestless requests: there is no digest to verify, and
@@ -327,6 +427,7 @@ func (g *Gate) run(ctx context.Context, ev *Evaluation) (*Verdict, error) {
 	}
 	v.Reason = reasonFor(res)
 	v.Message = messageFor(res)
+	g.enforce(ev, v)
 
 	// (§6.4 binding) A require-approval verdict on the enforcing path binds
 	// its approval BEFORE the decision row records: an unbound pause would
@@ -365,7 +466,7 @@ func (g *Gate) run(ctx context.Context, ev *Evaluation) (*Verdict, error) {
 	// positive signal the operator renders on (absent = no render under
 	// --policy-gate). Upsert semantics flip a previously-parked CR whose
 	// re-admission now allows. Advisory evals stamp nothing.
-	if v.Decision == audit.DecisionAllow && !ev.Advisory && !ev.DryRun && g.Conditions != nil && matchedKind(ev.Kind) {
+	if v.Decision == audit.DecisionAllow && !ev.Advisory && !ev.DryRun && !ev.deleting() && g.Conditions != nil && matchedKind(ev.Kind) {
 		g.Conditions.AllowedAsync(ev.Kind, ev.Subject.Namespace, ev.Subject.Name, v.RuleIDs)
 	}
 	// §5.9 compile-at-allow: an enforcing AgentRelease allow mints the
@@ -423,6 +524,9 @@ func (g *Gate) compilePolicy(ev *Evaluation, v *Verdict) {
 	if err != nil {
 		slog.Warn("runtimepolicy: compile failed; pin stays unserved", "kind", ev.Kind,
 			"namespace", ev.Subject.Namespace, "name", ev.Subject.Name, "err", err)
+		if g.Metrics != nil {
+			g.Metrics.IncPolicyCompileError()
+		}
 		return
 	}
 	g.PolicyDocs.Put(ev.Digest, doc, ev.Subject.Namespace+"/"+ev.Subject.Name)
@@ -509,6 +613,9 @@ func (g *Gate) compileSandboxPolicy(ev *Evaluation, v *Verdict) {
 	if err != nil {
 		slog.Warn("runtimepolicy: sandbox definition unreadable; digest stays unserved",
 			"namespace", ev.Subject.Namespace, "name", ev.Subject.Name, "err", err)
+		if g.Metrics != nil {
+			g.Metrics.IncPolicyCompileError()
+		}
 		return
 	}
 	if digest == "" {
@@ -533,6 +640,9 @@ func (g *Gate) compileSandboxPolicy(ev *Evaluation, v *Verdict) {
 	if err != nil {
 		slog.Warn("runtimepolicy: sandbox compile failed; digest stays unserved", "kind", ev.Kind,
 			"namespace", ev.Subject.Namespace, "name", ev.Subject.Name, "err", err)
+		if g.Metrics != nil {
+			g.Metrics.IncPolicyCompileError()
+		}
 		return
 	}
 	g.PolicyDocs.PutSandbox(digest, doc)
@@ -612,6 +722,36 @@ var matchedKinds = map[string]bool{"AgentRelease": true, "AgentDefinition": true
 
 func matchedKind(kind string) bool { return matchedKinds[kind] }
 
+// enforce applies the gate.enforced=false fail-open-by-config transform: the
+// evaluated decision is preserved as would_decision, the binding verdict
+// becomes an allow, and the row is recorded advisory. No approval, condition,
+// or runtime-policy side effect fires.
+func (g *Gate) enforce(ev *Evaluation, v *Verdict) {
+	if !g.DisableEnforcement || ev.Advisory {
+		return
+	}
+	ev.Advisory = true
+	wouldDecision, wouldRuleIDs, wouldReason := v.Decision, v.RuleIDs, v.Reason
+	v.Decision = audit.DecisionAllow
+	v.RuleIDs = []string{}
+	v.WouldDecision = wouldDecision
+	v.WouldRuleIDs = wouldRuleIDs
+	v.WouldReason = wouldReason
+	v.Reason = audit.ReasonApproved
+	v.Message = "enforcement disabled (gate.enforced=false); policy would have: " + wouldDecision
+}
+
+func wouldReasonFor(decision string) string {
+	switch decision {
+	case audit.DecisionDeny:
+		return audit.ReasonPolicyDeny
+	case audit.DecisionRequireApproval:
+		return audit.ReasonApprovalPending
+	default:
+		return audit.ReasonApproved
+	}
+}
+
 // denyInputsUnavailable is the §5.1 fail-closed deny shape: name the
 // unavailable input and the unevaluated rules.
 func (g *Gate) denyInputsUnavailable(ev *Evaluation, input string, rules []string, cause error) (*Verdict, error) {
@@ -623,6 +763,7 @@ func (g *Gate) denyInputsUnavailable(ev *Evaluation, input string, rules []strin
 		Message:       fmt.Sprintf("policy could not be evaluated: %s unavailable; unevaluated rules: %s", input, strings.Join(rules, ", ")),
 		PolicySetHash: g.Engine.PolicySetHash(),
 	}
+	g.enforce(ev, v)
 	if ev.DryRun {
 		return v, nil
 	}
@@ -649,6 +790,7 @@ func (g *Gate) denyEvalError(ev *Evaluation, res *policy.Result, msg string) (*V
 	} else {
 		v.PolicySetHash = g.Engine.PolicySetHash()
 	}
+	g.enforce(ev, v)
 	if ev.DryRun {
 		return v, nil
 	}
@@ -672,6 +814,7 @@ func (g *Gate) denyInputInvalid(ev *Evaluation, msg string) (*Verdict, error) {
 		Message:       "policy could not be evaluated: " + msg,
 		PolicySetHash: g.Engine.PolicySetHash(),
 	}
+	g.enforce(ev, v)
 	if ev.DryRun {
 		return v, nil
 	}
@@ -805,7 +948,7 @@ func (g *Gate) record(ev *Evaluation, in *policy.Inputs, res *policy.Result, v *
 		return "", err
 	}
 	d.PolicySetHash = hash
-	d.Evidence, err = evidenceJSON(in, res, approvalID)
+	d.Evidence, err = evidenceJSON(in, res, approvalID, v.WouldRuleIDs)
 	if err != nil {
 		return "", err
 	}
@@ -827,6 +970,9 @@ func (g *Gate) recordDenied(ev *Evaluation, v *Verdict, extra map[string]any) (s
 		return "", err
 	}
 	ev0 := map[string]any{"phase": "pre-evaluation"}
+	if len(v.WouldRuleIDs) > 0 {
+		ev0["wouldRuleIds"] = v.WouldRuleIDs
+	}
 	for k, val := range extra {
 		ev0[k] = val
 	}
@@ -838,6 +984,7 @@ func (g *Gate) recordDenied(ev *Evaluation, v *Verdict, extra map[string]any) (s
 		EvalPoint:      ev.EvalPoint,
 		Advisory:       ev.Advisory,
 		Decision:       v.Decision,
+		WouldDecision:  v.WouldDecision,
 		RuleIDs:        v.RuleIDs,
 		PolicySetHash:  hash,
 		Severity:       v.Severity,
@@ -873,7 +1020,7 @@ func policySetHashBytes(hash string) ([]byte, error) {
 
 // evidenceJSON renders the §5.5 evidence object (canonical JSON; integers
 // only). scanAgeHours is nil when the artifact has no scan.
-func evidenceJSON(in *policy.Inputs, res *policy.Result, approvalID string) ([]byte, error) {
+func evidenceJSON(in *policy.Inputs, res *policy.Result, approvalID string, wouldRuleIDs []string) ([]byte, error) {
 	var scanAge any
 	if scannedAt, err := time.Parse(time.RFC3339, in.Artifact.Scan.ScannedAt); err == nil && !scannedAt.IsZero() {
 		scanAge = int(in.Now.Sub(scannedAt) / time.Hour)
@@ -908,6 +1055,9 @@ func evidenceJSON(in *policy.Inputs, res *policy.Result, approvalID string) ([]b
 	// non-sandbox evidence is byte-identical to the prior shape.
 	if in.Sandbox {
 		ev["namespaceClass"] = "sandbox"
+	}
+	if len(wouldRuleIDs) > 0 {
+		ev["wouldRuleIds"] = wouldRuleIDs
 	}
 	return audit.Canonicalize(ev)
 }
@@ -960,6 +1110,7 @@ func (g *Gate) bindApproval(ev *Evaluation, res *policy.Result, decisionID strin
 			return "", err
 		}
 	}
+	stamp := g.Conditions != nil && !ev.deleting()
 	if approval.Satisfied(a) {
 		// Same-generation reuse: these exact spec bytes were already
 		// approved. Re-stamp the satisfied flip (the writer re-verifies the
@@ -969,7 +1120,7 @@ func (g *Gate) bindApproval(ev *Evaluation, res *policy.Result, decisionID strin
 			map[string]any{"boundDecisionId": decisionID, "changeDigest": changeDigest}); err != nil {
 			return "", err
 		}
-		if g.Conditions != nil {
+		if stamp {
 			g.Conditions.SatisfiedAsync(ev.Kind, ev.Subject.Namespace, ev.Subject.Name, changeDigest, a.ID, res.RuleIDs)
 		}
 		return a.ID, nil
@@ -981,11 +1132,11 @@ func (g *Gate) bindApproval(ev *Evaluation, res *policy.Result, decisionID strin
 		// over the same bytes.
 		switch a.Status {
 		case approval.StatusDenied:
-			if g.Conditions != nil {
+			if stamp {
 				g.Conditions.DeniedAsync(ev.Kind, ev.Subject.Namespace, ev.Subject.Name, a.ID, res.RuleIDs)
 			}
 		case approval.StatusExpired:
-			if g.Conditions != nil {
+			if stamp {
 				g.Conditions.ExpiredAsync(ev.Kind, ev.Subject.Namespace, ev.Subject.Name, a.ID, res.RuleIDs)
 			}
 		default:
@@ -1003,7 +1154,7 @@ func (g *Gate) bindApproval(ev *Evaluation, res *policy.Result, decisionID strin
 	// Park posture: the ALLOW response carries no condition — the
 	// ApprovalPending stamp fires post-response (the goroutine races the
 	// apiserver's persist; the writer's CREATE-race retries absorb it).
-	if g.Conditions != nil {
+	if stamp {
 		g.Conditions.ParkAsync(ev.Kind, ev.Subject.Namespace, ev.Subject.Name, a.ID, res.RuleIDs)
 	}
 	return a.ID, nil

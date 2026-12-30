@@ -1,0 +1,33 @@
+{{- if .Values.autoscaling.enabled }}
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ include "weftplane-gate.fullname" . }}
+  labels:
+    {{- include "weftplane-gate.labels" . | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ include "weftplane-gate.fullname" . }}
+  minReplicas: {{ .Values.autoscaling.minReplicas }}
+  maxReplicas: {{ .Values.autoscaling.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.autoscaling.targetCPUUtilizationPercentage }}
+    {{- if .Values.autoscaling.admissionLatency.enabled }}
+    # T3 latency-driven scaling; requires prometheus-adapter (or equivalent)
+    # serving gate_admission_duration_seconds as a Pods metric.
+    - type: Pods
+      pods:
+        metric:
+          name: {{ .Values.autoscaling.admissionLatency.metricName }}
+        target:
+          type: AverageValue
+          averageValue: {{ .Values.autoscaling.admissionLatency.targetAverageValue | quote }}
+    {{- end }}
+{{- end }}

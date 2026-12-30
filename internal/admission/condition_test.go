@@ -456,3 +456,110 @@ func TestIntermediateDecideStampsNothing(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+// TestDeletingDetectsDeletionTimestamp pins the deletionTimestamp probe: only
+// a non-empty RFC3339 string marks the reviewed object as being deleted.
+func TestDeletingDetectsDeletionTimestamp(t *testing.T) {
+	cases := []struct {
+		name string
+		obj  json.RawMessage
+		want bool
+	}{
+		{"nil object", nil, false},
+		{"no metadata", json.RawMessage(`{"spec":{}}`), false},
+		{"no timestamp", json.RawMessage(`{"metadata":{"name":"one"}}`), false},
+		{"null timestamp", json.RawMessage(`{"metadata":{"deletionTimestamp":null}}`), false},
+		{"empty timestamp", json.RawMessage(`{"metadata":{"deletionTimestamp":""}}`), false},
+		{"deleting", json.RawMessage(`{"metadata":{"deletionTimestamp":"2026-12-30T11:15:55Z"}}`), true},
+		{"malformed", json.RawMessage(`not-json`), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ev := &Evaluation{Object: tc.obj}
+			if got := ev.deleting(); got != tc.want {
+				t.Fatalf("deleting() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// withDeletionTimestamp adds metadata.deletionTimestamp to an object body, the
+// shape a delete of a finalized CR sends through admission as an UPDATE.
+func withDeletionTimestamp(t *testing.T, obj json.RawMessage) json.RawMessage {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal(obj, &m); err != nil {
+		t.Fatal(err)
+	}
+	meta, _ := m["metadata"].(map[string]any)
+	if meta == nil {
+		meta = map[string]any{}
+		m["metadata"] = meta
+	}
+	meta["deletionTimestamp"] = "2026-12-30T11:15:55Z"
+	raw, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+// TestDeletingObjectSkipsAllowStamp pins that a delete-finalizer UPDATE still
+// evaluates to the same verdict but schedules no condition stamp: the CR is
+// gone before the async status PUT can land.
+func TestDeletingObjectSkipsAllowStamp(t *testing.T) {
+	g, _, _, _ := testGate(t)
+	f := newConditionFake(t, conditionObject(map[string]any{
+		"artifact": map[string]any{"digest": testDigest, "repository": testRepo},
+	}))
+	g.Conditions = conditionWriter(t, f.srv.URL)
+	ev := bindEval(nil)
+	ev.Operation = "UPDATE"
+	ev.Object = withDeletionTimestamp(t, ev.Object)
+	v, err := g.Admit(context.Background(), ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.Decision != audit.DecisionAllow {
+		t.Fatalf("verdict must still evaluate to allow, got %+v", v)
+	}
+	deadline := time.Now().Add(300 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if f.putCount() > 0 {
+			t.Fatalf("deleting object must stamp nothing, got %d puts", f.putCount())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TestDeletingObjectSkipsParkStampButBinds pins the bindApproval gate: the
+// approval binding still lands on a delete-finalizer UPDATE, but the park
+// stamp is skipped.
+func TestDeletingObjectSkipsParkStampButBinds(t *testing.T) {
+	g, _, svc := approvalBindingGate(t)
+	f := newConditionFake(t, conditionObject(map[string]any{
+		"artifact": map[string]any{"digest": testDigest, "repository": testRepo},
+	}))
+	g.Conditions = conditionWriter(t, f.srv.URL)
+	ev := bindEval(nil)
+	ev.Operation = "UPDATE"
+	ev.Object = withDeletionTimestamp(t, ev.Object)
+	v, err := g.Admit(context.Background(), ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.Decision != audit.DecisionRequireApproval {
+		t.Fatalf("verdict must stay require-approval, got %+v", v)
+	}
+	list, _ := svc.Store.List()
+	if len(list) != 1 || list[0].Status != approval.StatusPending {
+		t.Fatalf("binding must still land pending, got %+v", list)
+	}
+	deadline := time.Now().Add(300 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if f.putCount() > 0 {
+			t.Fatalf("deleting object must stamp nothing, got %d puts", f.putCount())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}

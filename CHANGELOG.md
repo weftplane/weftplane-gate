@@ -3,6 +3,140 @@
 Policy enforcement: admission webhook, cosign verification, approval
 workflow, and runtime-policy distribution.
 
+## v1.0.7 (2026-12-30)
+
+### Added
+
+- **Ops machinery (design-gate §4.2, §7.2, §9).** The chart defaults to
+  two replicas with a `PodDisruptionBudget` (`minAvailable: 1`), leader
+  election for background controllers over `coordination.k8s.io/v1` Leases
+  while every replica serves admission, optional T3 HPA (`autoscaling.*`,
+  CPU baseline plus opt-in admission-latency metric), real `/readyz`
+  checks (datastore reachable, compiled policy set loaded, audit chain
+  writable), and `/metrics` exposing the specified Prometheus `gate_*`
+  metric set (decisions, admission duration, input staleness, compile and
+  Rego errors, active set hash, chain-head age, pending approvals,
+  condition-stamp write lag, publish-state cache hit ratio, verification
+  failures).
+- **`gate.enforced` / `GATE_ENFORCED`.** `false` runs advisory (Gate-lite)
+  mode: binding verdicts are recorded with `would_decision` but always
+  allowed, the process logs a SECURITY WARNING, and the chart suppresses
+  the `ValidatingWebhookConfiguration`. Intended for standalone installs
+  only.
+- **Audit anchoring and verification (§4.2, §6.8).** Nightly anchors
+  publish `(head_hash, head_length)` to an append-only file or HTTPS sink
+  and store receipts in `gate.audit_anchors`; the leader-elected runner
+  performs hourly tail (10k) and weekly full scans, stores the chain prune
+  boundary in `gate.chain_state`, enforces interval + freshness grace
+  (default 2h, capped at 24h; 26h alert shape; stale anchors fail admission
+  closed), emits
+  `io.weftplane.audit.verification_failed` on failure, and `GET
+  /v1/audit/anchors` verifies anchors on read. Chart values: `anchor.*`,
+  `verifier.*`.
+- **Explicit retention tool.** New `/weftplane-gate-retention` binary
+  (default 24 months, dry-run unless `--apply`) prunes chained decisions
+  and terminal approvals through the Postgres stores and emits an audited
+  `io.weftplane.audit.retention_pruned` event to Core. Never a silent
+  background job; chart value `retention.months`.
+- **Release hardening.** Release workflow now signs the image and OCI
+  chart with keyless cosign and attaches a CycloneDX SBOM attestation to
+  the image digest.
+- **Policy packs:** rules reject `type: rego` with an explicit
+  deferred-design message (CEL remains the supported type); `severity`
+  is validated and part of the active set hash. Chart value
+  `networkPolicy.opsIngressCIDR` makes the ops-port ingress source
+  explicit (default `0.0.0.0/0`: kubelet probes and scrapers).
+
+### Fixed
+
+- **AgentRelease condition stamps:** the status subresource PUT 422'd
+  (`status.revision` / `status.appliedFleetRevision`: Required value)
+  whenever Gate stamped a condition on a freshly created AgentRelease
+  whose status was still empty, so `ApprovalPending` / `PolicyAllowed`
+  conditions never landed. The splice now seeds the missing pair on
+  AgentRelease status writes (`revision` from the live
+  `metadata.generation`, `appliedFleetRevision` 0) — the same floor the
+  operator's `maintainRevisions` writes — and preserves values the
+  operator already set; other kinds are unchanged.
+- **Spurious missed-stamp on deleting CRs:** deleting a finalized CR is an
+  UPDATE through the webhook (`metadata.deletionTimestamp` set), and Gate
+  re-scheduled a condition stamp for it after the object was gone — the
+  writer retried the GET five times and logged "condition stamp failed;
+  missed-stamp window" (three WARNs per E2E run). Admission still
+  evaluates and records the deletion update, but condition stamps
+  (`PolicyAllowed` / `ApprovalPending` / `Approved` / `Denied` / `Expired`)
+  are now skipped when the reviewed object carries `deletionTimestamp`.
+- **Core-forwarded actor binding (eval and approve):** the verified
+  `sa/core` peer (CN or SPIFFE URI) is Core's authenticated proxy and may
+  forward an end-user principal in `X-Weftplane-Actor-Id`; Gate previously
+  rejected every header that differed from the peer identity, so Core's
+  publish pre-check and approval decide calls failed `401`. Every other
+  verified peer still must name itself, and cert-less callers stay refused.
+- **Publish pre-check evaluation:** `eval_point=publish` now evaluates
+  publish-point pack rules without applying the admission baseline
+  invariants (digest pin on a CR, Registry publish-state, deploy
+  visibility, k8s identity mapping), which cannot hold for an artifact that
+  does not exist yet. The default-deny backstop still denies when no
+  publish rule matches; an unmapped Core actor keeps the supplied workspace
+  in the decision row.
+- **Anchor runner startup:** `Runner.Run` now executes due work immediately
+  before entering the ticker loop, so the full scan on leader start no
+  longer waits up to the ticker interval (the test no longer masks the
+  delay with a 5 ms retry).
+- **Metrics observability:** advisory/shadow decisions are labeled
+  `decision="would-<decision>"` (preserving rule IDs and original would
+  reason) instead of masquerading as binding `allow`/`approved`;
+  superseded `gate_policy_active_set_hash` series are deleted rather than
+  zeroed; `gate_audit_chain_head_age` and `gate_approval_pending_count`
+  expose `NaN` on store errors instead of `0`.
+- **HA leader election:** lease-round failures surface immediately on
+  `gate_leader_election_healthy` / `gate_leader_election_errors_total`,
+  while the `/readyz` `leader-election` check is debounced — it fails only
+  after 3 consecutive failed rounds or when rounds have failed past the
+  renew deadline without a successful round, so a single transient failed
+  round does not flip readiness.
+  Leader-election RBAC is tightened to `get`/`create`/`update` on Leases
+  in the lease namespace only (unused Events, ConfigMaps, and Namespace
+  RBAC removed).
+- **Chart PVC anchoring:** `anchor.persistence.fsGroup` (default `65532`)
+  now renders pod `fsGroup` for file sinks so UID 65532 can write a PVC.
+- **Anchors API:** `GET /v1/audit/anchors` caps `limit` at 100 and rejects
+  larger values with HTTP 400; OpenAPI documents the bound.
+- **Database migration:** added the idempotent admin migration
+  `migrations/001_gate_schema.sql` covering `gate.decisions`,
+  `gate.approvals`, `gate.chain_state`, `gate.audit_anchors`, ownership,
+  and the least-privilege Gate role grants. Manual admin upgrade/grants
+  requirement is documented in README, chart README, and NOTES: the chart
+  does not run migrations and Gate's startup DDL never grants itself
+  database/schema privileges (fresh default umbrella installs already let
+  `wp_gate` self-migrate).
+- **Condition-write lag metric accuracy:** `gate_condition_write_lag_seconds`
+  keeps its name for Prometheus compatibility and now documents accurately
+  that it measures the most recently landed condition stamp write (GET →
+  status PUT, including bounded retries), not end-to-end
+  decision-to-condition lag; help text, design doc, and chart README match.
+- **Chart pod-spec fix:** `imagePullSecrets` now renders at the pod spec
+  (`spec.template.spec.imagePullSecrets`) instead of nested under the
+  container where Kubernetes ignored it.
+- **Docs/openapi/image metadata:** retention examples use a past cutoff;
+  OpenAPI top-level server is 9443 only with path-level server overrides
+  for `/healthz` (8081 and 9443), `/readyz`, and `/metrics` (8081 only);
+  Dockerfile header no longer says "Phase 1 skeleton image"; `chart/Chart.yaml`
+  drops the unsupported `license` field that triggered Helm's strict-parse
+  warning.
+- **Docs/chart:** `CHANGELOG.md` v1.0.5 named the non-existent
+  `existingPolicyPackConfigMap` value; the actual value is
+  `policyPacksConfigMap`. Stale "v1.0.0 ships Gate-lite mode" framing was
+  removed from `docs/design-gate.md`, and §11 deferral status is now
+  explicit.
+- **Chart README:** pinned OCI install commands added; ops-port
+  NetworkPolicy wording corrected to match the default any-source rule
+  (pin `opsIngressCIDR` per cluster).
+- **`internal/approval/pgstore`:** replaced the stale "FK deferred to
+  audit-chain slice" comment with the actual invariant (the approval is
+  bound before its decision row exists; the decision evidence carries
+  `approvalId`; the cross-store FK is intentionally absent).
+
 ## v1.0.6 (2026-12-16)
 
 ### Fixed
@@ -23,17 +157,20 @@ workflow, and runtime-policy distribution.
   with `reason=approved`; it no longer emits a duplicate
   `approval.requested` event for an already-decided generation.
 
+Install: `helm pull oci://ghcr.io/weftplane/weftplane-gate --version 1.0.6`
+(image tag `v1.0.6`).
+
 ## v1.0.5 (2026-12-12)
 
 ### Added
 
 - **Chart: policy packs from values or an existing ConfigMap.** The chart
   can render `policies/packs.json` inline from `policyPacks` values, or
-  mount an operator-managed ConfigMap via `existingPolicyPackConfigMap`;
+  mount an operator-managed ConfigMap via `policyPacksConfigMap`;
   the CEL example and namespace note in the chart README were corrected.
 
-Install: `helm pull oci://ghcr.io/weftplane/weftplane-gate --version 1.0.6`
-(image tag `v1.0.6`).
+Install: `helm pull oci://ghcr.io/weftplane/weftplane-gate --version 1.0.5`
+(image tag `v1.0.5`).
 
 ## v1.0.4 (2026-12-10)
 
