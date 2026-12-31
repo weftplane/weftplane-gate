@@ -15,5 +15,11 @@ spec:
       port: {{ .Values.service.admissionPort }}
       targetPort: admission
       protocol: TCP
+    {{- if .Values.webhook.enabled }}
+    - name: webhook
+      port: {{ .Values.webhook.port }}
+      targetPort: webhook
+      protocol: TCP
+    {{- end }}
   selector:
     {{- include "weftplane-gate.selectorLabels" . | nindent 4 }}

@@ -1,9 +1,16 @@
 // Command gate is the Weftplane Gate entry point (docs/design-gate.md §7.2).
 //
-// Ports: 9443 = admission webhook + advisory eval API + decision/audit
-// reads + the GateService ConnectRPC (TLS; optional client mTLS) + GET
-// /healthz liveness; 8081 = ops (/healthz, /readyz). PORT overrides the
-// ops port for local development; ADMIT_PORT overrides 9443.
+// Ports: 9443 = advisory eval API + decision/audit reads + the GateService
+// ConnectRPC (TLS; optional client mTLS) + GET /healthz liveness, plus the
+// legacy cert-less POST /admission path when the dedicated webhook listener
+// is inactive; 8081 = ops (/healthz, /readyz); 9444 = dedicated
+// admission-webhook HTTPS listener (started only when
+// WEFTPLANE_GATE_WEBHOOK_TLS_CERT/KEY are set; WEFTPLANE_GATE_WEBHOOK_ADDR
+// overrides the address). When the dedicated listener is active, cert-less
+// POST /admission on 9443 is refused (401); verified mTLS peers keep the
+// 9443 path. Admission bodies are capped at 4 MiB on both listeners.
+// PORT overrides the ops port for local development; ADMIT_PORT overrides
+// 9443.
 //
 // TLS: WEFTPLANE_GATE_TLS_CERT and WEFTPLANE_GATE_TLS_KEY — set both for
 // TLS, neither for local plaintext, or the process refuses to start.
@@ -46,8 +53,9 @@ import (
 )
 
 const (
-	defaultOpsPort   = "8081"
-	defaultAdmitPort = "9443"
+	defaultOpsPort     = "8081"
+	defaultAdmitPort   = "9443"
+	defaultWebhookAddr = ":9444"
 )
 
 type packFile struct {
@@ -93,6 +101,7 @@ func main() {
 func run(log *slog.Logger) error {
 	opsAddr := ":" + envOr("PORT", defaultOpsPort)
 	admitAddr := ":" + envOr("ADMIT_PORT", defaultAdmitPort)
+	webhookAddr := envOr("WEFTPLANE_GATE_WEBHOOK_ADDR", defaultWebhookAddr)
 
 	m := metrics.NewGate()
 	enforced, err := envBool("GATE_ENFORCED", true)
@@ -459,6 +468,11 @@ func run(log *slog.Logger) error {
 	if !haveTLS {
 		log.Warn("9443 serving plaintext: set WEFTPLANE_GATE_TLS_CERT/KEY for TLS", "addr", admitAddr)
 	}
+	webhookCert, webhookKey := os.Getenv("WEFTPLANE_GATE_WEBHOOK_TLS_CERT"), os.Getenv("WEFTPLANE_GATE_WEBHOOK_TLS_KEY")
+	haveWebhookTLS, err := resolveCertPair(webhookCert, webhookKey, "WEFTPLANE_GATE_WEBHOOK_TLS_CERT", "WEFTPLANE_GATE_WEBHOOK_TLS_KEY")
+	if err != nil {
+		return err
+	}
 	// Client mTLS (§7.2, 3b MEDIUM-1): with a configured CA the wrapper
 	// serves cert-less callers ONLY the kube-apiserver webhook — eval,
 	// ConnectRPC, and audit reads demand a verified peer (401 otherwise).
@@ -501,14 +515,23 @@ func run(log *slog.Logger) error {
 	var handler http.Handler = admission.Handler(g, rp)
 	// G-3: the identity-bearing 9443 surfaces (eval, audit reads,
 	// approvals, the ConnectRPC) demand a verified peer — ALWAYS. With a
-	// client CA the wrapper enforces mTLS (except the cert-less webhook);
-	// without one no chain can verify, so the same wrapper refuses those
-	// surfaces outright instead of serving an unauthenticated control
-	// plane (cc989f6-class fail-closed). /healthz rides outside the
-	// wrapper (liveness-only).
-	handler = admission.RequireVerifiedPeer(handler)
+	// client CA the wrapper enforces mTLS; without one no chain can verify,
+	// so the same wrapper refuses those surfaces outright instead of serving
+	// an unauthenticated control plane (cc989f6-class fail-closed). The
+	// cert-less /admission exemption on 9443 applies only while the
+	// dedicated webhook listener is inactive: with WEFTPLANE_GATE_WEBHOOK_TLS_CERT/KEY
+	// set the apiserver reaches /admission on 9444 and 9443 refuses
+	// cert-less /admission (verified peers keep the defense-in-depth path).
+	// /healthz rides outside the wrapper (liveness-only).
+	handler = admission.RequireVerifiedPeer(handler, admission.WithDedicatedWebhook(haveWebhookTLS))
 	if clientCAs != nil {
-		log.Info("9443 requires verified peers except the webhook", "ca", caPath)
+		if haveWebhookTLS {
+			log.Info("9443 requires verified peers for every route; cert-less /admission is refused (webhook served on the dedicated TLS listener)", "ca", caPath, "webhook", webhookAddr)
+		} else {
+			log.Info("9443 requires verified peers except the webhook", "ca", caPath)
+		}
+	} else if haveWebhookTLS {
+		log.Warn("no client CA configured: 9443 refuses cert-less /admission (dedicated webhook listener is active) and serves ONLY /healthz; eval, audit reads, and approvals refuse — set WEFTPLANE_GATE_CLIENT_CA to serve them", "webhook", webhookAddr)
 	} else {
 		log.Warn("no client CA configured: 9443 serves ONLY the cert-less webhook (+ /healthz); eval, audit reads, and approvals refuse — set WEFTPLANE_GATE_CLIENT_CA to serve them")
 	}
@@ -592,6 +615,17 @@ func run(log *slog.Logger) error {
 			},
 		})
 	}
+	var webhookSrv *http.Server
+	if haveWebhookTLS {
+		webhookSrv = &http.Server{
+			Addr:              webhookAddr,
+			Handler:           admission.WebhookHandler(g),
+			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       30 * time.Second,
+			WriteTimeout:      30 * time.Second,
+			IdleTimeout:       60 * time.Second,
+		}
+	}
 	opsSrv := &http.Server{
 		Addr: opsAddr,
 		Handler: gate.NewHandler(
@@ -599,6 +633,7 @@ func run(log *slog.Logger) error {
 			gate.WithReadiness(readyChecks...),
 		),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
@@ -606,6 +641,7 @@ func run(log *slog.Logger) error {
 		Addr:              admitAddr,
 		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
@@ -620,7 +656,7 @@ func run(log *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	errCh := make(chan error, 2)
+	errCh := make(chan error, 3)
 	go func() {
 		errCh <- opsSrv.ListenAndServe()
 	}()
@@ -631,6 +667,11 @@ func run(log *slog.Logger) error {
 		}
 		errCh <- admitSrv.ListenAndServe()
 	}()
+	if webhookSrv != nil {
+		go func() {
+			errCh <- webhookSrv.ListenAndServeTLS(webhookCert, webhookKey)
+		}()
+	}
 	// Approval expiry sweeper (§5.6 invariant 3): expiry is a deny, never
 	// a silent pass — Decide refuses past-deadline approvals anyway; the
 	// sweeper flips state and writes the audit rows between decides.
@@ -692,7 +733,7 @@ func run(log *slog.Logger) error {
 	} else {
 		startControllers(ctx)
 	}
-	log.Info("weftplane-gate listening", "ops", opsAddr, "admission", admitAddr, "tls", haveTLS, "enforced", enforced)
+	log.Info("weftplane-gate listening", "ops", opsAddr, "admission", admitAddr, "tls", haveTLS, "webhook", webhookAddr, "webhookTLS", haveWebhookTLS, "enforced", enforced)
 
 	var once sync.Once
 	shutdown := func() {
@@ -701,6 +742,9 @@ func run(log *slog.Logger) error {
 			defer cancel()
 			_ = opsSrv.Shutdown(shutdownCtx)
 			_ = admitSrv.Shutdown(shutdownCtx)
+			if webhookSrv != nil {
+				_ = webhookSrv.Shutdown(shutdownCtx)
+			}
 		})
 	}
 
@@ -719,8 +763,12 @@ func run(log *slog.Logger) error {
 // resolveTLSMode implements the set-together rule: TLS requires both
 // env paths; exactly one is a hard error; neither is plaintext.
 func resolveTLSMode(cert, key string) (bool, error) {
+	return resolveCertPair(cert, key, "WEFTPLANE_GATE_TLS_CERT", "WEFTPLANE_GATE_TLS_KEY")
+}
+
+func resolveCertPair(cert, key, certEnv, keyEnv string) (bool, error) {
 	if (cert != "") != (key != "") {
-		return false, errors.New("WEFTPLANE_GATE_TLS_CERT and WEFTPLANE_GATE_TLS_KEY must be set together")
+		return false, fmt.Errorf("%s and %s must be set together", certEnv, keyEnv)
 	}
 	return cert != "", nil
 }

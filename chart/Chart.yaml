@@ -2,6 +2,6 @@ apiVersion: v2
 name: weftplane-gate
 description: Weftplane Gate — policy decision point
 type: application
-version: 1.0.7
-appVersion: "1.0.7"
+version: 1.0.8
+appVersion: "1.0.8"
 home: https://github.com/weftplane/weftplane-gate

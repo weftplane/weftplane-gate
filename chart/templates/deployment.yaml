@@ -1,4 +1,5 @@
 {{- include "weftplane-gate.validatePolicySources" . -}}
+{{- include "weftplane-gate.validateWebhookEnabled" . -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -16,16 +17,24 @@ spec:
     metadata:
       labels:
         {{- include "weftplane-gate.selectorLabels" . | nindent 8 }}
-      {{- if .Values.policyPacks }}
+      {{- if or .Values.policyPacks .Values.policyPacksConfigMap .Values.webhook.enabled }}
       annotations:
+        {{- if .Values.policyPacks }}
         checksum/policy-packs: {{ include "weftplane-gate.policyPacksJSON" . | sha256sum }}
-      {{- else if .Values.policyPacksConfigMap }}
-      {{- /* The chart cannot render an existing ConfigMap; hash its live
-      data via the cluster lookup so an edit to the referenced ConfigMap
-      rolls the pod. lookup returns empty under helm template/lint, which
-      yields a stable hash and no spurious diff. */}}
-      annotations:
+        {{- else if .Values.policyPacksConfigMap }}
+        {{- /* The chart cannot render an existing ConfigMap; hash its live
+        data via the cluster lookup so an edit to the referenced ConfigMap
+        rolls the pod. lookup returns empty under helm template/lint, which
+        yields a stable hash and no spurious diff. */}}
         checksum/policy-packs: {{ (lookup "v1" "ConfigMap" .Release.Namespace .Values.policyPacksConfigMap).data | toJson | sha256sum }}
+        {{- end }}
+        {{- if .Values.webhook.enabled }}
+        {{- /* Hash the rendered webhook.yaml (cert Secret + VWC): with the
+        Secret present lookup returns the stored data, so the hash is stable
+        across renders; deleting the Secret regenerates the pair and the
+        changed hash rolls the pods to load the new cert. */}}
+        checksum/webhook-cert: {{ include (print $.Template.BasePath "/webhook.yaml") . | sha256sum }}
+        {{- end }}
       {{- end }}
     spec:
       {{- if or .Values.conditionWriter.enabled .Values.namespaceClass.enabled .Values.sandboxRuns.enabled .Values.leaderElection.enabled }}
@@ -54,7 +63,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: {{ .Chart.Name }}
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default (printf "v%s" .Chart.AppVersion) }}"
+          image: {{ include "weftplane-gate.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           env:
             # Ports; the process, service, and probes agree (§7.2).
@@ -62,6 +71,14 @@ spec:
               value: {{ .Values.opsPort | quote }}
             - name: ADMIT_PORT
               value: {{ .Values.admissionPort | quote }}
+            {{- if .Values.webhook.enabled }}
+            - name: WEFTPLANE_GATE_WEBHOOK_ADDR
+              value: {{ printf ":%d" (int .Values.webhook.port) | quote }}
+            - name: WEFTPLANE_GATE_WEBHOOK_TLS_CERT
+              value: /etc/weftplane-gate/webhook-tls/tls.crt
+            - name: WEFTPLANE_GATE_WEBHOOK_TLS_KEY
+              value: /etc/weftplane-gate/webhook-tls/tls.key
+            {{- end }}
             - name: GATE_SERVICE_ACCOUNT
               value: {{ .Values.gateServiceAccount | default (printf "system:serviceaccount:%s:%s" .Release.Namespace (include "weftplane-gate.fullname" .)) | quote }}
             - name: POD_NAMESPACE
@@ -207,6 +224,11 @@ spec:
             - name: admission
               containerPort: {{ .Values.admissionPort }}
               protocol: TCP
+            {{- if .Values.webhook.enabled }}
+            - name: webhook
+              containerPort: {{ .Values.webhook.port }}
+              protocol: TCP
+            {{- end }}
           livenessProbe:
             httpGet:
               path: {{ .Values.probes.livenessPath }}
@@ -219,6 +241,11 @@ spec:
             {{- if .Values.tls.secretName }}
             - name: tls
               mountPath: /etc/weftplane-gate/tls
+              readOnly: true
+            {{- end }}
+            {{- if .Values.webhook.enabled }}
+            - name: webhook-tls
+              mountPath: /etc/weftplane-gate/webhook-tls
               readOnly: true
             {{- end }}
             {{- if .Values.roots.existingSecret }}
@@ -258,6 +285,11 @@ spec:
         - name: tls
           secret:
             secretName: {{ .Values.tls.secretName }}
+        {{- end }}
+        {{- if .Values.webhook.enabled }}
+        - name: webhook-tls
+          secret:
+            secretName: {{ .Values.webhook.certSecretName | default (printf "%s-webhook-cert" (include "weftplane-gate.fullname" .)) }}
         {{- end }}
         {{- if .Values.roots.existingSecret }}
         - name: roots

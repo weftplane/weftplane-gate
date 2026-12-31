@@ -1,44 +1,101 @@
 {{- /*
   §5.1 ValidatingWebhookConfiguration — the wiring that routes
-  agents.weftplane.io writes to Gate. Without it kube-apiserver never calls
-  /admission, so Gate's PolicyCompliant condition is never stamped.
+  agents.weftplane.io writes to Gate — plus the dedicated webhook listener's
+  serving certificate.
 
-  This is a REGULAR chart resource, not an install hook. The 1.0.1 operator
-  hook Job failed on every install (shell-less kubectl in a distroless
-  image plus a path-less VWC) and left clusters without enforcement. Helm
-  creates this with the release, before the Deployment is Available; until
-  the Gate pod is Ready every matched write is DENIED fail-closed (a call
-  to a Service with no endpoints fails, and failurePolicy=Fail turns that
-  into a denial). A fresh install writes no matched CRs before Gate is
-  Ready, and an upgrade keeps the old pod's endpoints live, so this is the
-  documented fail-closed posture rather than a silent allow.
+  The webhook calls Gate over a dedicated HTTPS listener on the chart
+  Service (webhook.port, default 9444), separate from the 9443 mTLS serving
+  surface, which keeps its platform-signed cert (tls.secretName). The chart
+  generates the webhook CA + leaf itself (operator pattern, §7.2): genCA
+  creates the CA, genSignedCert signs a leaf for the Service DNS names, and
+  the same render pins ca.Cert as the VWC caBundle, so the pair always
+  matches. No pre-provisioned secret or post-install hook is required.
 
-  caBundle is read from the pre-provisioned TLS secret (.Values.tls.secretName,
-  key ca.crt — already base64) via the cluster lookup. Provision that secret
-  BEFORE install: an empty caBundle makes kube-apiserver reject the TLS
-  handshake, and every matched write is denied fail-closed. Cert generation
-  and rotation stay with cert-manager or the operator (design-operator.md
-  §7.2). `helm template`/`helm lint` cannot look up a secret, so they render
-  caBundle: "" without erroring.
+  Lifecycle: the pair is auto-created when the cert Secret is absent and
+  reused on later renders via lookup when present (no CA rotation on
+  upgrade). It is NOT automatically renewed: the leaf is valid for
+  webhook.certValidityDays (default 825) and the CA for
+  webhook.caValidityDays (default 3650). Manual rotation: delete the cert
+  Secret and run helm upgrade — the next render mints a fresh pair, updates
+  the VWC caBundle in the same apply, and the Deployment's
+  checksum/webhook-cert annotation changes so the pods roll and load the
+  new cert. helm template/lint cannot look up the cluster, so they generate
+  a fresh pair; caBundle is always non-empty.
+
+  Fresh-install note: helm renders this file twice (once for the
+  Deployment's checksum/webhook-cert annotation, once for the resources), so
+  with no stored Secret the two renders mint different random pairs; the
+  first later helm upgrade rolls the pods once to align the annotation with
+  the stored Secret. Upgrades with the Secret present are stable.
+
+  This is a REGULAR chart resource, not an install hook. Helm creates it
+  with the release, before the Deployment is Available; until the Gate pod
+  is Ready every matched write is DENIED fail-closed (a call to a Service
+  with no endpoints fails and failurePolicy=Fail turns that into a denial).
+  A fresh install writes no matched CRs before Gate is Ready. Rolling an
+  existing release from the 9443-only layout to the 9444 listener updates
+  the VWC/Service atomically with the chart apply while the pods roll: old
+  pods do not listen on 9444, so with failurePolicy Fail matched writes
+  fail closed during the rollout window — plan the cutover and verify the
+  new pods serve 9444 before resuming matched writes.
 
   Gate's own condition/annotation patches UPDATE the matched kinds from its
   service account; internal/admission/gate.go short-circuits those
-  (reason=self-write) so they neither re-enter policy evaluation nor
-  deadlock against an input outage.
+  (reason=self-write).
 
-  Escape hatch: webhook.enabled=false renders no VWC (e.g. a plaintext-9443
-  dev install, where the webhook is unreachable and a Fail policy would deny
-  every matched write). enforced=false (§3.2 standalone Gate-lite) also
-  suppresses the VWC — the runtime records advisory rows only.
+  Escape hatches: webhook.enabled=false renders no cert Secret, Service
+  port, listener env, or VWC; enforced=false (§3.2 standalone Gate-lite)
+  suppresses the VWC only (advisory rows, no enforcement).
 */}}
-{{- if and .Values.enforced .Values.webhook.enabled .Values.tls.secretName }}
-{{- $ca := lookup "v1" "Secret" .Release.Namespace .Values.tls.secretName }}
-{{- $caBundle := "" }}
-{{- if $ca }}
-{{- if $ca.data }}
-{{- $caBundle = index $ca.data "ca.crt" | default "" }}
+{{- include "weftplane-gate.validateWebhookEnabled" . -}}
+{{- if .Values.webhook.enabled }}
+{{- $name := include "weftplane-gate.fullname" . }}
+{{- $svc := printf "%s.%s.svc" $name .Release.Namespace }}
+{{- $certSecretName := .Values.webhook.certSecretName | default (printf "%s-webhook-cert" $name) }}
+{{- $caValidity := int .Values.webhook.caValidityDays }}
+{{- $certValidity := int .Values.webhook.certValidityDays }}
+{{- $port := int .Values.webhook.port }}
+{{- if le $caValidity 0 }}
+{{- fail (printf "webhook.caValidityDays must be positive, got %v" .Values.webhook.caValidityDays) }}
 {{- end }}
+{{- if le $certValidity 0 }}
+{{- fail (printf "webhook.certValidityDays must be positive, got %v" .Values.webhook.certValidityDays) }}
 {{- end }}
+{{- if or (le $port 0) (gt $port 65535) }}
+{{- fail (printf "webhook.port must be 1..65535, got %v" .Values.webhook.port) }}
+{{- end }}
+{{- $prev := lookup "v1" "Secret" .Release.Namespace $certSecretName }}
+{{- $tlsCrt := "" }}
+{{- $tlsKey := "" }}
+{{- $caCrt := "" }}
+{{- if and $prev $prev.data (index $prev.data "tls.crt") (index $prev.data "tls.key") (index $prev.data "ca.crt") }}
+{{- /* Reuse the stored pair (values are already base64): no CA rotation on upgrade. */}}
+{{- $tlsCrt = index $prev.data "tls.crt" }}
+{{- $tlsKey = index $prev.data "tls.key" }}
+{{- $caCrt = index $prev.data "ca.crt" }}
+{{- else }}
+{{- $dnsNames := list $svc (printf "%s.%s.svc.cluster.local" $name .Release.Namespace) }}
+{{- $ca := genCA (printf "%s-webhook-ca" $name) $caValidity }}
+{{- $cert := genSignedCert $svc nil $dnsNames $certValidity $ca }}
+{{- $tlsCrt = $cert.Cert | b64enc }}
+{{- $tlsKey = $cert.Key | b64enc }}
+{{- $caCrt = $ca.Cert | b64enc }}
+{{- end }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $certSecretName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "weftplane-gate.labels" . | nindent 4 }}
+type: kubernetes.io/tls
+data:
+  tls.crt: {{ $tlsCrt }}
+  tls.key: {{ $tlsKey }}
+  ca.crt: {{ $caCrt }}
+{{- if .Values.enforced }}
+---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingWebhookConfiguration
 metadata:
@@ -59,16 +116,17 @@ webhooks:
     failurePolicy: Fail
     timeoutSeconds: 10
     clientConfig:
-      caBundle: {{ $caBundle | quote }}
+      caBundle: {{ $caCrt | quote }}
       service:
         namespace: {{ .Release.Namespace }}
-        name: {{ include "weftplane-gate.fullname" . }}
+        name: {{ $name }}
         path: /admission
-        port: {{ .Values.service.admissionPort }}
+        port: {{ $port }}
     rules:
       - apiGroups: ["agents.weftplane.io"]
         apiVersions: ["v1alpha1"]
         operations: ["CREATE", "UPDATE"]
         resources: ["agentreleases", "agentdefinitions", "mcpartifacts"]
         scope: "*"
+{{- end }}
 {{- end }}

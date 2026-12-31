@@ -41,7 +41,6 @@ func TestGateMetricsExposition(t *testing.T) {
 		`gate_publish_state_cache_hit_ratio 0.75`,
 		`gate_audit_verification_failures_total 1`,
 		`gate_policy_compile_errors_total 1`,
-		`gate_rego_eval_errors_total 0`,
 		`gate_enforced 0`,
 		`gate_policy_active_set_hash{hash="sha256:def"} 1`,
 		`gate_approval_pending_count 3`,

@@ -4,25 +4,24 @@ WARNING: gate.enforced=false — Gate is running in advisory (Gate-lite) mode.
 Binding admission verdicts are recorded with would_decision but always
 allowed, and no ValidatingWebhookConfiguration is rendered. This is intended
 for standalone installs only; do not use it on a production cluster.
-{{- else if and .Values.webhook.enabled (not .Values.tls.secretName) }}
-WARNING: webhook.enabled=true but tls.secretName is empty.
-
-No ValidatingWebhookConfiguration was rendered: writes to agentreleases,
-agentdefinitions, and mcpartifacts are NOT admission-gated. Set
-tls.secretName to the pre-provisioned Secret holding tls.crt/tls.key/
-ca.crt, or set webhook.enabled=false explicitly if admission is wired
-out-of-band.
 {{- else if .Values.webhook.enabled }}
 Weftplane Gate is installed with admission enforcement enabled
 (ValidatingWebhookConfiguration weftplane-gate-policy.weftplane.io,
 failurePolicy: Fail).
 
 Every matched write is DENIED fail-closed until the Gate pod is Ready —
-including while the Service has no endpoints. caBundle is copied from
-ca.crt in tls.secretName via the cluster lookup; if it rendered empty
-(helm template/lint cannot look up Secrets), the apiserver's TLS
-handshake fails and every matched write is denied. Provision the Secret
-before install.
+including while the Service has no endpoints. The webhook calls the
+dedicated HTTPS listener on port {{ .Values.webhook.port }}; the chart
+generates the CA + serving cert into Secret
+{{ .Values.webhook.certSecretName | default (printf "%s-webhook-cert" (include "weftplane-gate.fullname" .)) }}
+and pins its CA as the VWC caBundle (a matching pair in every render;
+auto-created when absent, reused via lookup when present; NOT auto-renewed).
+To rotate manually: delete that Secret and run helm upgrade — the chart
+mints a fresh pair, updates the VWC caBundle in the same apply, and the
+Deployment checksum annotation rolls the pods onto the new cert. Rolling an
+existing 9443-only release to the 9444 listener fails matched writes closed
+with failurePolicy Fail while old pods (no 9444 listener) roll — plan the
+cutover and verify the new pods serve 9444 first.
 
 Verify enforcement from Core: GET /readyz shows policyEnforced=true, and
 the core_policy_admission_present metric is 1.

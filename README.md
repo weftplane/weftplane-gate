@@ -20,6 +20,8 @@ Part of the [Weftplane](https://github.com/weftplane/weftplane) platform.
   `failurePolicy: Fail`). Denies fail-closed on unavailable inputs or
   audit-write failure, honors `request.dryRun`, bounds input resolution with a
   shared 8 s budget, and short-circuits Gate's own condition/annotation writes.
+  The chart wires a dedicated webhook HTTPS listener with an in-chart CA/leaf
+  and pins its CA as the VWC `caBundle` (no external cert hook needed).
   `gate.enforced=false` (env `GATE_ENFORCED`) switches to advisory Gate-lite
   mode: verdicts record `would_decision` but always allow, with a security
   warning; standalone installs only.
@@ -72,7 +74,11 @@ Part of the [Weftplane](https://github.com/weftplane/weftplane) platform.
   enabled; leader readiness is debounced against single-round failures), and
   Prometheus `gate_*` metrics on `/metrics` (including leader-election
   health/errors and condition-stamp write latency). Release images and OCI charts are keyless
-  cosign-signed; the image carries a CycloneDX SBOM attestation.
+  cosign-signed; images carry SPDX JSON SBOM and SLSA-lite provenance attestations
+  (verified in-workflow), and each release publishes a GitHub release with the chart
+  package attached (shared `component-release.yml` workflow, which requires a
+  successful `ci.yml` push run on `main` for the tagged commit before
+  publishing).
 - **Input clients** — mTLS ConnectRPC identity/quota clients to Core and direct
   Registry C2 record reads, cached with fail-closed staleness bounds. Approval
   transitions and audit-retention events export as CloudEvents to Core when
@@ -80,11 +86,11 @@ Part of the [Weftplane](https://github.com/weftplane/weftplane) platform.
 
 ## Install
 
-Pinned OCI chart and image (current release 1.0.7):
+Pinned OCI chart and image (current release 1.0.8):
 
 ```sh
-helm pull oci://ghcr.io/weftplane/weftplane-gate --version 1.0.7
-helm install weftplane-gate ./weftplane-gate-1.0.7.tgz \
+helm pull oci://ghcr.io/weftplane/weftplane-gate --version 1.0.8
+helm install weftplane-gate ./weftplane-gate-1.0.8.tgz \
   -n weftplane-system --create-namespace --values values.yaml
 ```
 
@@ -128,21 +134,52 @@ GATE_TEST_PG_DSN=postgres://gate:gate@localhost:55432/gate?sslmode=disable \
   go test -race ./...
 helm lint chart
 helm template gate chart --set tls.secretName=tls-test
+helm template gate chart --set image.digest=sha256:0000000000000000000000000000000000000000000000000000000000000000
 ```
 
 Ports (§7.2): `9443` (`ADMIT_PORT` overrides) serves the admission webhook
-`POST /admission`, the eval API, decision/audit reads (including
-`/v1/audit/anchors`), the ConnectRPC services, and liveness `GET /healthz`;
-`8081` (`PORT` overrides) serves ops (`/healthz`, `/readyz`, `/metrics`).
+`POST /admission` (cert-less only while the dedicated webhook listener is
+inactive; verified mTLS peers keep this path), the eval API, decision/audit
+reads (including `/v1/audit/anchors`), the ConnectRPC services, and liveness
+`GET /healthz`; `8081` (`PORT` overrides) serves ops (`/healthz`, `/readyz`,
+`/metrics`); `9444` (`WEFTPLANE_GATE_WEBHOOK_ADDR` overrides, default
+`:9444`) is the dedicated admission-webhook HTTPS listener, started only
+when `WEFTPLANE_GATE_WEBHOOK_TLS_CERT` and
+`WEFTPLANE_GATE_WEBHOOK_TLS_KEY` are set; it serves only `POST /admission`
+and 404s every other path (TLS without client certs). Both listeners cap
+`POST /admission` bodies at 4 MiB (`http.MaxBytesReader`); an oversized body
+is denied fail-closed with an AdmissionReview `allowed: false`,
+`status.code: 413`, HTTP 200. The 9444 HTTPS server sets
+`ReadHeaderTimeout` 5s, `ReadTimeout` 30s, `WriteTimeout` 30s, and
+`IdleTimeout` 60s. When the dedicated webhook TLS is active, cert-less
+`POST /admission` on 9443 is refused (401); with the webhook TLS env unset
+the legacy cert-less 9443 behaviour is preserved. The chart generates that
+listener's CA + leaf in-chart, pins the CA as the VWC `caBundle`, and adds a
+pod-template `checksum/webhook-cert` annotation so cert rotation rolls the
+pods. The cert is auto-created if the Secret is absent, reused via lookup
+when present, and is NOT auto-renewed (`webhook.certValidityDays` default
+825 / `webhook.caValidityDays` default 3650); manual rotation is deleting the
+Secret plus `helm upgrade` (regenerates the pair, updates `caBundle`
+atomically, rolls the pods); expect matched writes to be denied under
+`failurePolicy: Fail` from the `caBundle` switch until the rolling restart
+completes, so rotate in a maintenance window. On a fresh install the
+checksum annotation and the resource render mint separate random pairs, so
+the first later upgrade performs one rolling restart. The 9443
+platform-signed serving cert is unchanged. NetworkPolicy sources are split by listener: `9443` admits only
+namespace peers (`allowReleaseNamespace` + `allowedPeerNamespaces`); the
+webhook port `9444` admits only `apiserverIngressCIDRs` /
+`apiserverIngressAllowAny`. CIDR lists are strictly validated at render
+(malformed entries fail; a `/0` catch-all requires the matching `allowAny:
+true`; empty lists render no rule).
 `/readyz` returns 503 unless the datastore is reachable, the compiled policy
 set is loaded, the audit chain is writable, and (when leader election is
 enabled) leader-election lease rounds are healthy; Registry/Core stay out of
 readiness so input outages deny admission with a cause instead of hiding the
 signal. TLS material comes from `WEFTPLANE_GATE_TLS_CERT`/`_KEY` (both or
 neither; plaintext with a warning when unset). `WEFTPLANE_GATE_CLIENT_CA`
-enables client mTLS: the cert-less apiserver webhook always reaches
-`POST /admission`, while eval, audit, approvals, and ConnectRPC require a
-verified peer (without a client CA only the webhook and `/healthz` answer).
+enables client mTLS: eval, audit, approvals, and ConnectRPC require a
+verified peer (without a client CA only `/healthz` — plus the cert-less
+webhook while the dedicated webhook listener is inactive — answer).
 
 Policy packs load once at startup from `GATE_POLICIES_FILE`; without them the
 baseline invariants plus default-deny still enforce. Verification roots come

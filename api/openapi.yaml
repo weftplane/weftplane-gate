@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Weftplane Gate API
-  version: 1.0.7
+  version: 1.0.8
   description: |
     Weftplane Gate surface (docs/design-gate.md §5.1, §4.2, §6.2, §7.2).
     Gate deliberately exposes no public REST API: the C5 enforcement surface

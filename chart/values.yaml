@@ -37,12 +37,18 @@ enforced: true
 image:
   repository: ghcr.io/weftplane/weftplane-gate
   tag: "" # defaults to v-prefixed .Chart.AppVersion
+  # Optional digest pin: "sha256:<64 lowercase hex>". When set the image is
+  # rendered as repository@digest and tag is ignored; malformed values fail
+  # the render.
+  digest: ""
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
 
 # Ports per docs/design-gate.md §7.2: 8081 = ops (/healthz /readyz),
-# 9443 = admission webhook + eval API + decision/audit reads (TLS).
+# 9443 = eval API + decision/audit reads + mTLS surfaces (TLS), plus the
+# legacy cert-less /admission path when the dedicated webhook listener is
+# inactive; webhook.port (9444) serves the dedicated admission webhook.
 opsPort: 8081
 admissionPort: 9443
 
@@ -52,28 +58,56 @@ service:
   admissionPort: 9443
 
 # TLS terminating on 9443: cert/key from a pre-provisioned secret
-# (cert-manager or operator-managed; the VWC caBundle must pin the same CA).
-# Leave empty to serve 9443 plaintext (local development only — the process
-# logs a warning). clientCAKey names a CA-bundle key in the same secret;
-# when set the listener verifies client certificates (mTLS) — Core and the
-# CLI present their keypairs, kube-apiserver may connect cert-less.
+# (cert-manager or operator-managed; the platform-signed serving cert stays
+# for mTLS clients). Leave empty to serve 9443 plaintext (local development
+# only — the process logs a warning). clientCAKey names a CA-bundle key in
+# the same secret; when set the listener verifies client certificates
+# (mTLS) — Core and the CLI present their keypairs. Cert-less POST
+# /admission on 9443 is refused when the dedicated webhook listener is
+# active (webhook TLS env set); in legacy/standalone mode (webhook TLS env
+# unset) 9443 still admits the cert-less webhook. The VWC no longer reads
+# ca.crt from this secret: the dedicated webhook listener has its own
+# chart-managed cert (webhook.*).
 #
 # REQUIRED FOR THE IDENTITY-BEARING SURFACES (G-3): without a client CA the
-# gate REFUSES to serve eval, audit reads, and approvals on 9443 — only the
-# cert-less webhook (+ /healthz) answers, loudly logged at boot. A deploy
-# that needs those surfaces must set secretName AND clientCAKey (the CA
-# bundle rides in the same secret).
+# gate REFUSES to serve eval, audit reads, and approvals on 9443 — only
+# /healthz (plus the cert-less webhook when the dedicated listener is
+# inactive) answers, loudly logged at boot. A deploy that needs those
+# surfaces must set secretName AND clientCAKey (the CA bundle rides in the
+# same secret).
 tls:
   secretName: ""
   clientCAKey: ""
 
-# §5.1 ValidatingWebhookConfiguration. Rendered only when tls.secretName is
-# also set and enforced=true: the webhook must be reachable over TLS with a
-# pinned caBundle, so a plaintext-9443 dev install gets no VWC (a Fail policy
-# against an unreachable webhook would deny every matched write).
-# false is the escape hatch for installs that wire admission out-of-band.
+# §5.1 ValidatingWebhookConfiguration + dedicated in-chart webhook TLS.
+# When enabled the chart renders a kubernetes.io/tls Secret (chart-managed
+# CA + leaf for the Service DNS names), exposes webhook.port on the Service,
+# mounts the Secret and sets WEFTPLANE_GATE_WEBHOOK_TLS_CERT/KEY (the Gate
+# process starts the dedicated HTTPS listener only when both are set), and
+# renders the VWC with clientConfig.port = webhook.port and caBundle = the
+# generated CA (always non-empty, including helm template/lint).
+# Lifecycle: the cert is auto-created when the Secret is absent and reused
+# on later renders via lookup when present; it is NOT auto-renewed (leaf
+# certValidityDays default 825, CA caValidityDays default 3650). Manual
+# rotation: delete the Secret, then run helm upgrade — the new cert and VWC
+# caBundle land atomically in that apply and the Deployment's
+# checksum/webhook-cert annotation rolls the pods onto the new cert.
+# With webhook TLS active the 9443 listener refuses cert-less /admission
+# (the apiserver uses 9444; verified mTLS peers keep 9443). Upgrading an
+# existing 9443-only release to 9444 rolls the pods: old pods do not listen
+# on 9444, so with failurePolicy Fail matched writes fail closed during the
+# rollout — plan the cutover and verify the new pods serve 9444.
+# enforced=true is required for the VWC itself; enforced=false suppresses it
+# (advisory standalone mode). false is the escape hatch for installs that
+# wire admission out-of-band (no cert Secret, Service port, listener, or
+# VWC).
+# certSecretName defaults to "<fullname>-webhook-cert".
 webhook:
   enabled: true
+  port: 9444
+  certSecretName: ""
+  caValidityDays: 3650
+  certValidityDays: 825
 
 # RuntimePolicy distribution: comma-separated caller identities
 # allowed to Get compiled documents over mTLS. Entries are byte-exact —
@@ -201,13 +235,34 @@ verifier:
 retention:
   months: 24
 
-# §7.5 default-deny NetworkPolicy for the gate pod (G-2): 9443 ingress is
-# limited to kube-apiserver (the cert-less webhook) plus the mTLS peers —
-# the release namespace by default (Core/Gateway/Console call the eval,
-# approval, and policy surfaces) and allowedPeerNamespaces — and 8081 is
-# admitted from opsIngressCIDR (default any source: kubelet probes and
-# Prometheus scrapers; pin it per cluster or to your monitoring CIDR). Egress:
-# 443/9443/5432 (registry, Core, Postgres) and cluster DNS.
+# §7.5 default-deny NetworkPolicy for the gate pod (G-2), fail-closed by
+# default: every CIDR list defaults to [] and every allowAny opt-in to
+# false; an empty/false peer renders no rule at all (an empty from/to block
+# in a NetworkPolicy rule would mean "allow all").
+#
+# Ingress sources are split by listener:
+# - admissionPort (9443) admits ONLY namespace peers — the release namespace
+#   when allowReleaseNamespace is true (Core/Gateway/Console call the eval,
+#   approval, and policy surfaces) plus allowedPeerNamespaces. CIDRs are
+#   never admitted on 9443.
+# - webhook.port (9444, only when webhook.enabled) admits ONLY apiserver
+#   sources: apiserverIngressCIDRs, or apiserverIngressAllowAny=true which
+#   renders 0.0.0.0/0. Namespace peers are never admitted on 9444.
+# - opsPort (8081): opsIngressCIDRs or opsIngressAllowAny (renders
+#   0.0.0.0/0) — set node/probe and monitoring CIDRs in production.
+# Egress backends (443/9443/5432 + registryPodPorts + apiserverPodPorts):
+# allowEgressCIDRs or egressAllowAny (renders 0.0.0.0/0); cluster DNS is
+# always allowed.
+#
+# CIDR entries are strictly validated at render: `<ip>/<prefix>` with no
+# whitespace or zone; IPv4 octets 0-255 / prefix 0-32 or IPv6 hex groups
+# (at most one `::`; 8 groups without it, fewer with it) / prefix 0-128.
+# Malformed entries fail the render. A /0 catch-all (any `<addr>/0`, not
+# just 0.0.0.0/0) is rejected unless the list's allowAny flag is true
+# (apiserverIngressAllowAny / opsIngressAllowAny / egressAllowAny); the
+# allowAny flags must be booleans. Empty lists stay valid and render no
+# rule (the umbrella chart enforces presence of required sources).
+#
 # registryPodPorts are the registry's POD ports — policies match POST-DNAT,
 # so a ClusterIP svc call surfaces the backing pod's port, not 443 — and
 # it is a LIST because the registry serves two legs on different pod ports:
@@ -221,18 +276,20 @@ retention:
 # context deadline exceeded at the inputBudget while the same path served
 # bare probe pods; adding 6443 flipped it both directions). A missing port
 # silently degrades in.Sandbox to fail-closed non-sandbox — the sandbox
-# compile trigger never fires.
-# apiserverIngressCIDR/opsIngressCIDR/allowEgressCIDR default wide — pin per
-# cluster.
+# compile trigger never fires. Default []: set [6443] when the in-cluster
+# API reads (condition writer / namespace class) are in use.
 networkPolicy:
   enabled: true
-  apiserverIngressCIDR: 0.0.0.0/0
-  opsIngressCIDR: 0.0.0.0/0
+  apiserverIngressCIDRs: []
+  apiserverIngressAllowAny: false
+  opsIngressCIDRs: []
+  opsIngressAllowAny: false
   allowReleaseNamespace: true
   allowedPeerNamespaces: []
   registryPodPorts: [5000, 8080]
-  apiserverPodPorts: [6443]
-  allowEgressCIDR: 0.0.0.0/0
+  apiserverPodPorts: []
+  allowEgressCIDRs: []
+  egressAllowAny: false
 
 # §6.4 condition writer: stamps PolicyCompliant on the
 # operator CRs post-admission. ON by default — writer-off plus a

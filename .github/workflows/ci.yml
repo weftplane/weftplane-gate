@@ -108,3 +108,35 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build image
         run: docker build .
+
+  chart:
+    # Helm lint/template and fail-closed render assertions for the chart (B4).
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Helm
+        uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
+      - name: Lint chart
+        run: helm lint chart
+      - name: Render chart
+        run: helm template weftplane-gate chart >/dev/null
+      - name: Render with digest pin
+        run: |
+          out="$(helm template weftplane-gate chart \
+            --set image.digest=sha256:0000000000000000000000000000000000000000000000000000000000000000)"
+          printf '%s\n' "$out" | grep -q 'ghcr.io/weftplane/weftplane-gate@sha256:0000000000000000000000000000000000000000000000000000000000000000'
+      - name: Reject malformed digest
+        run: |
+          if helm template weftplane-gate chart --set image.digest=sha256:nothex >/dev/null 2>&1; then
+            echo "::error title=chart::malformed image.digest rendered successfully"
+            exit 1
+          fi
+      - name: Default NetworkPolicy admits no CIDR peers
+        run: |
+          if helm template weftplane-gate chart | grep -q 'ipBlock:'; then
+            echo "::error title=chart::empty default CIDR lists must render no ipBlock rules"
+            exit 1
+          fi

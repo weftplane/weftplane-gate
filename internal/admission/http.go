@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 
@@ -14,6 +16,12 @@ import (
 	"github.com/weftplane/weftplane-gate/internal/policy"
 	"github.com/weftplane/weftplane-gate/internal/runtimepolicy"
 )
+
+// maxAdmissionBodyBytes bounds POST /admission bodies on both the 9443 and
+// 9444 listeners. An oversized review is denied fail-closed as an
+// AdmissionReview response (allowed=false, status.code 413) with HTTP 200,
+// matching the undecodable-review convention the apiserver expects.
+const maxAdmissionBodyBytes = 4 << 20
 
 // Handler serves the 9443 surface (§7.2): POST /admission (the VWC webhook),
 // POST /v1/eval (advisory eval API), GET /v1/audit/tail and /v1/audit/verify
@@ -44,6 +52,19 @@ func Handler(g *Gate, rp ...*runtimepolicy.Server) http.Handler {
 	return peerctx.ExtractIdentity(mux)
 }
 
+// WebhookHandler is the dedicated webhook HTTPS listener's handler: POST
+// /admission only, reusing the same Gate wiring as the 9443 surface. Every
+// other path or method is 404.
+func WebhookHandler(g *Gate) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/admission" {
+			http.NotFound(w, r)
+			return
+		}
+		g.serveAdmission(w, r)
+	})
+}
+
 // WithHealthz mounts liveness-only GET /healthz ahead of the admission
 // handler on the 9443 surface: Core's §7.9 policy-watch probe GETs
 // CORE_GATE_URL + /healthz here, and the kube liveness probe carries no
@@ -60,10 +81,29 @@ func WithHealthz(next http.Handler) http.Handler {
 	return mux
 }
 
+// PeerOption configures RequireVerifiedPeer.
+type PeerOption func(*peerPolicy)
+
+type peerPolicy struct {
+	dedicatedWebhook bool
+}
+
+// WithDedicatedWebhook states whether the dedicated webhook TLS listener
+// (9444) is active. When active, cert-less POST /admission on 9443 is
+// refused: the apiserver reaches /admission through the dedicated listener,
+// so the 9443 cert-less exemption closes (verified mTLS peers keep the
+// defense-in-depth path). When inactive (legacy/standalone dev mode), the
+// cert-less /admission exemption on 9443 is preserved.
+func WithDedicatedWebhook(active bool) PeerOption {
+	return func(p *peerPolicy) { p.dedicatedWebhook = active }
+}
+
 // RequireVerifiedPeer wraps the 9443 handler; main installs it ALWAYS
 // (3b MEDIUM-1, G-3): every route except the kube-apiserver webhook
-// demands a verified client certificate with an EXTRACTABLE principal —
-// cert-less callers reach only POST /admission, everything else is 401.
+// demands a verified client certificate with an EXTRACTABLE principal.
+// Cert-less callers reach only POST /admission when the dedicated webhook
+// listener is inactive (WithDedicatedWebhook(false)); with it active,
+// cert-less /admission is 401 too and everything else is 401 regardless.
 // A chain that verifies but names no principal (no URI SAN, no CN — the
 // G-1 rider) is refused with the rest: the per-caller surfaces consume
 // peerctx.FromContext, which is populated iff IdentityFromTLS succeeds,
@@ -71,10 +111,18 @@ func WithHealthz(next http.Handler) http.Handler {
 // With no client CA configured no verified chain can exist, so the same
 // wrapper refuses the identity-bearing surfaces (eval, audit reads,
 // approvals, ConnectRPC) outright rather than serve them unauthenticated.
-func RequireVerifiedPeer(next http.Handler) http.Handler {
+func RequireVerifiedPeer(next http.Handler, opts ...PeerOption) http.Handler {
+	var p peerPolicy
+	for _, opt := range opts {
+		opt(&p)
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if _, ok := peerctx.IdentityFromTLS(r.TLS); !ok {
 			if r.Method == http.MethodPost && r.URL.Path == "/admission" {
+				if p.dedicatedWebhook {
+					http.Error(w, "cert-less /admission is served only by the dedicated webhook listener", http.StatusUnauthorized)
+					return
+				}
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -127,10 +175,17 @@ type admissionStatus struct {
 }
 
 func (g *Gate) serveAdmission(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxAdmissionBodyBytes)
 	var env admissionEnvelope
 	if err := json.NewDecoder(r.Body).Decode(&env); err != nil || env.Request == nil {
 		// Undecodable review: fail closed — the apiserver holds the write
-		// (failurePolicy: Fail) and reports this body.
+		// (failurePolicy: Fail) and reports this body. Oversized bodies get
+		// their own denial with status.code 413.
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusOK, denied(fmt.Sprintf("admission request body exceeds %d MiB limit", maxAdmissionBodyBytes>>20), http.StatusRequestEntityTooLarge))
+			return
+		}
 		writeJSON(w, http.StatusOK, denied("undecodable AdmissionReview", http.StatusBadRequest))
 		return
 	}

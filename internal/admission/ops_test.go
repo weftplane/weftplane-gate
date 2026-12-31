@@ -215,7 +215,6 @@ func TestGateMetricsWiring(t *testing.T) {
 		`gate_input_staleness_seconds{source="quota"} 5`,
 		`gate_publish_state_cache_hit_ratio 0.75`,
 		`gate_policy_compile_errors_total 0`,
-		`gate_rego_eval_errors_total 0`,
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("metrics missing %q:\n%s", want, out)

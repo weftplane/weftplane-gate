@@ -234,9 +234,9 @@ func (g *Gate) run(ctx context.Context, ev *Evaluation) (verdict *Verdict, err e
 	// qualifies: a body-supplied username (the review is cert-less) cannot
 	// use this path to skip evaluation of a create. Residual: a forged
 	// UPDATE review naming the gate SA still short-circuits — the
-	// NetworkPolicy on 9443 is the control, and it only confines callers
-	// when apiserverIngressCIDR is pinned to the apiserver (the chart's
-	// shipped default is 0.0.0.0/0: pin it on real installs).
+	// NetworkPolicy on 9443/9444 is the control, and it confines callers
+	// only when apiserverIngressCIDRs is pinned to the apiserver (the
+	// chart ships fail-closed empty CIDR lists: set them on real installs).
 	if !ev.Advisory && ev.Operation == "UPDATE" && ev.Username == g.GateSA && matchedKind(ev.Kind) {
 		return &Verdict{Decision: audit.DecisionAllow, Reason: ReasonSelfWrite, Message: "self-write short-circuit"}, nil
 	}

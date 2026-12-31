@@ -5,12 +5,12 @@ Helm chart for Weftplane Gate
 
 ## Install
 
-Pinned OCI release (current release 1.0.7; chart tags are bare semver, image
+Pinned OCI release (current release 1.0.8; chart tags are bare semver, image
 tags carry the `v` prefix in the same-name GHCR package):
 
 ```sh
-helm pull oci://ghcr.io/weftplane/weftplane-gate --version 1.0.7
-helm install weftplane-gate ./weftplane-gate-1.0.7.tgz \
+helm pull oci://ghcr.io/weftplane/weftplane-gate --version 1.0.8
+helm install weftplane-gate ./weftplane-gate-1.0.8.tgz \
   -n weftplane-system --create-namespace --values values.yaml
 ```
 
@@ -129,20 +129,27 @@ run one Gate release per namespace when using inline packs.
 | `verifier.tailInterval` / `tailSize` / `fullInterval` | `1h` / `10000` / `168h` | Hourly tail verification size and weekly full scan schedule |
 | `retention.months` | `24` | Default retention documented to operators; deletion is explicit via `/weftplane-gate-retention`, never a background job |
 | `image.repository` | `ghcr.io/weftplane/weftplane-gate` | Container image |
-| `image.tag` | `""` (chart `appVersion`) | Image tag |
+| `image.tag` | `""` (chart `appVersion`) | Image tag (ignored when `image.digest` is set) |
+| `image.digest` | `""` | Optional digest pin: `sha256:<64 lowercase hex>`. When set the image renders as `repository@digest` (tag ignored); malformed values fail the render |
 | `image.pullPolicy` | `IfNotPresent` | Image pull policy |
 | `imagePullSecrets` | `[]` | Pull secrets for private registries |
 | `opsPort` | `8081` | Ops port (`/healthz`, `/readyz`, `/metrics`) |
-| `admissionPort` | `9443` | Admission webhook + eval API + decision reads |
+| `admissionPort` | `9443` | Eval API + decision/audit reads + mTLS surfaces (TLS); also serves the legacy cert-less `POST /admission` only when the dedicated webhook listener is inactive. When `WEFTPLANE_GATE_WEBHOOK_TLS_CERT/KEY` are set, cert-less `/admission` on 9443 is refused (401); verified mTLS peers keep the 9443 path |
 | `service.opsPort` / `service.admissionPort` | `8081` / `9443` | Service ports |
-| `tls.secretName` | `""` | Secret with `tls.crt`/`tls.key` terminating 9443, plus `ca.crt` copied into the VWC `caBundle`; empty = plaintext (dev only, logged) and no VWC is rendered |
-| `tls.clientCAKey` | `""` | CA-bundle key in `tls.secretName` enabling client mTLS. **Without it the gate refuses to serve eval/audit/approvals on 9443** (only the cert-less webhook + `/healthz` answer) |
-| `webhook.enabled` | `true` | §5.1 `ValidatingWebhookConfiguration` (also requires `tls.secretName` and `enforced: true`). Matches CREATE/UPDATE on `agentreleases`, `agentdefinitions`, `mcpartifacts`; `failurePolicy: Fail`; owner annotation `weftplane.io/webhook-owner: gate`. Set `false` only when admission is wired out-of-band |
+| `tls.secretName` | `""` | Secret with `tls.crt`/`tls.key` terminating 9443 (platform-signed serving cert for mTLS clients); empty = plaintext (dev only, logged). No longer read for the VWC `caBundle` |
+| `tls.clientCAKey` | `""` | CA-bundle key in `tls.secretName` enabling client mTLS. **Without it the gate refuses to serve eval/audit/approvals on 9443** (only `/healthz` — plus the cert-less webhook while the dedicated webhook listener is inactive — answers) |
+| `webhook.enabled` | `true` | §5.1 dedicated HTTPS webhook listener + chart-managed cert Secret + `ValidatingWebhookConfiguration` (VWC itself also requires `enforced: true`). Matches CREATE/UPDATE on `agentreleases`, `agentdefinitions`, `mcpartifacts`; `failurePolicy: Fail`; owner annotation `weftplane.io/webhook-owner: gate`. Set `false` only when admission is wired out-of-band (also removes the webhook Service port, cert Secret, and listener env). With it enabled, cert-less `POST /admission` on 9443 is refused. Must be a boolean |
+| `webhook.port` | `9444` | Dedicated webhook HTTPS port: `containerPort`, Service `webhook` port, `clientConfig.port`, and `WEFTPLANE_GATE_WEBHOOK_ADDR` |
+| `webhook.certSecretName` | `""` (`<fullname>-webhook-cert`) | Name of the chart-managed `kubernetes.io/tls` webhook cert Secret (keys `tls.crt`, `tls.key`, `ca.crt`), mounted at `/etc/weftplane-gate/webhook-tls` |
+| `webhook.caValidityDays` / `webhook.certValidityDays` | `3650` / `825` | Generated webhook CA / leaf validity in days. The cert is auto-created if the Secret is absent and reused via lookup when present; it is NOT auto-renewed (manual rotation: delete the Secret + `helm upgrade`, which regenerates the pair, updates the VWC `caBundle`, and rolls the pods via the `checksum/webhook-cert` annotation) |
 | `postgres.existingSecret` / `postgres.secretKey` | `""` / `url` | Secret carrying the credential-bearing DSN (the only DSN source — no plaintext value is rendered) |
-| `networkPolicy.*` | `enabled: true` | Default-deny NetworkPolicy: 9443 from kube-apiserver + mTLS peers (release namespace / `allowedPeerNamespaces`); ops port `8081` admitted from `networkPolicy.opsIngressCIDR` (default `0.0.0.0/0` so kubelet probes and Prometheus scrapers can reach it — pin this CIDR per cluster). Pin `apiserverIngressCIDR`/`allowEgressCIDR` too |
-| `networkPolicy.opsIngressCIDR` | `0.0.0.0/0` | Source CIDR for the ops port (`/healthz`, `/readyz`, `/metrics`). Default matches any source; restrict to node/probe and monitoring CIDRs in production |
+| `networkPolicy.*` | `enabled: true` | Fail-closed default-deny NetworkPolicy: no `0.0.0.0/0` defaults. Sources are split by listener: `admissionPort` 9443 admits ONLY namespace peers (`allowReleaseNamespace` + `allowedPeerNamespaces`); the dedicated webhook port 9444 (when `webhook.enabled`) admits ONLY `apiserverIngressCIDRs`/`apiserverIngressAllowAny`; ops port 8081 from `opsIngressCIDRs`/`opsIngressAllowAny`; egress backends from `allowEgressCIDRs`/`egressAllowAny` plus pod ports. An empty/false peer renders no rule; cluster DNS is always allowed. `networkPolicy.enabled` must be a real boolean (a null or non-boolean value fails the render). Set `networkPolicy.enabled=false` (for clusters with an external default-deny policy) to omit the NetworkPolicy and skip CIDR/opt-in validation |
+| `networkPolicy.apiserverIngressCIDRs` / `apiserverIngressAllowAny` | `[]` / `false` | Apiserver source CIDRs admitted ONLY to the dedicated webhook port (`webhook.port`, 9444); `true` renders the legacy `0.0.0.0/0` opt-in. Never admits 9443. Pin to your control-plane/apiserver CIDR(s); strict CIDR validation, and any `/0` catch-all requires `apiserverIngressAllowAny: true` |
+| `networkPolicy.opsIngressCIDRs` / `opsIngressAllowAny` | `[]` / `false` | Source CIDRs (or `true` for `0.0.0.0/0`) for the ops port (`/healthz`, `/readyz`, `/metrics`). Set node/probe and monitoring CIDRs in production; `/0` catch-all requires `opsIngressAllowAny: true` |
+| `networkPolicy.allowEgressCIDRs` / `egressAllowAny` | `[]` / `false` | Destination CIDRs (or `true` for `0.0.0.0/0`) for egress to registry/Core/Postgres (443/9443/5432 + pod ports); on post-DNAT CNIs cover node/pod destination IPs; `/0` catch-all requires `egressAllowAny: true` |
+| `networkPolicy.allowReleaseNamespace` / `allowedPeerNamespaces` | `true` / `[]` | Namespace peers admitted to the 9443 mTLS surfaces (Core/Gateway/Console calls) only; release namespace by default. Never admitted to webhook port 9444 |
 | `networkPolicy.registryPodPorts` | `[5000, 8080]` | Registry **pod** ports (policies match post-DNAT, so ClusterIP calls surface the backing pod's port, not 443) — a missing port makes `Record()` fail-closed-deny |
-| `networkPolicy.apiserverPodPorts` | `[6443]` | kube-apiserver pod port — the default/kubernetes endpoint surfaces `nodeIP:6443` after DNAT; without it the namespace-class source and condition writer blackhole |
+| `networkPolicy.apiserverPodPorts` | `[]` | kube-apiserver pod ports added as TCP egress (e.g. `[6443]` for post-DNAT CNIs, where the default/kubernetes endpoint surfaces `nodeIP:6443`); without `6443` the namespace-class source and condition writer blackhole |
 | `gateServiceAccount` | `""` (computed) | Gate's own SA identity string (self-write short-circuit, §5.1). Empty = computed as `system:serviceaccount:<release namespace>:<fullname>` — the exact subject of the pod's `serviceAccountName` — so the pin matches **any** release name and namespace. Override only if you rename the SA out-of-band |
 | `policyPacks` | unset | Inline policy packs: a YAML list (`[{name,mode,rules}]`) or the `{"packs":[...]}` envelope, or a raw JSON string (emitted verbatim). Rendered into the `gate-packs` ConfigMap (key `packs.json`), mounted at `/etc/weftplane-gate/policies` with `GATE_POLICIES_FILE=/etc/weftplane-gate/policies/packs.json`; a checksum annotation rolls the pod when the packs change. Mutually exclusive with the two sources below |
 | `policyPacksConfigMap` | `""` | Name of an existing ConfigMap (release namespace) carrying `packs.json`, used instead of rendering one. Same mount and env; the pod template hashes the ConfigMap's live data via the cluster lookup so edits roll the pod (empty under `helm template`/`lint`) |
@@ -174,26 +181,76 @@ the RoleBindings with one ClusterRoleBinding for cluster-wide reach.
 
 The chart ships the §5.1 `ValidatingWebhookConfiguration`
 `weftplane-gate-policy.weftplane.io` (`failurePolicy: Fail`, owner
-annotation `weftplane.io/webhook-owner: gate`) when `webhook.enabled` is
-true **and** `tls.secretName` is set. It matches `CREATE`/`UPDATE` on
-`agentreleases`, `agentdefinitions`, and `mcpartifacts` in
-`agents.weftplane.io/v1alpha1` and posts to `/admission` on the chart
-Service's admission port, with `sideEffects: NoneOnDryRun` (dry-run
-admissions are evaluated, but Gate skips its writes). It is a regular chart
-resource — Helm creates it with the release. `failurePolicy: Fail` denies
-every matched write from the
-moment the VWC exists, including while the Service has no endpoints
-(the apiserver's call fails, which Fail turns into a denial), so a fresh
-install must not write matched CRs before Gate is Ready and an upgrade
-keeps the old pod serving throughout.
+annotation `weftplane.io/webhook-owner: gate`) when `webhook.enabled` and
+`enforced` are true. It matches `CREATE`/`UPDATE` on `agentreleases`,
+`agentdefinitions`, and `mcpartifacts` in `agents.weftplane.io/v1alpha1`
+and posts to `/admission` on the chart Service's dedicated webhook port
+(`webhook.port`, default `9444`), with `sideEffects: NoneOnDryRun`
+(dry-run admissions are evaluated, but Gate skips its writes). It is a
+regular chart resource — Helm creates it with the release.
+`failurePolicy: Fail` denies every matched write from the moment the VWC
+exists, including while the Service has no endpoints (the apiserver's call
+fails, which Fail turns into a denial), so a fresh install must not write
+matched CRs before Gate is Ready. A deeper cut: upgrading an existing
+9443-only release onto the dedicated 9444 webhook updates the VWC and
+Service atomically with the chart apply, but old pods do not listen on
+9444 yet — with `failurePolicy: Fail`, matched writes fail closed for the
+short rollout window until new pods serve 9444. Plan the cutover and verify
+the new pods listen on 9444 before resuming matched writes.
 
-`caBundle` is copied from `ca.crt` in `tls.secretName` via Helm's cluster
-lookup. Provision that secret **before** install with the same CA that
-signs the serving cert; `helm template`/`helm lint` cannot look up a
-secret and render an empty `caBundle`, which would deny every matched
-write fail-closed. Set `webhook.enabled=false` only when admission is
-wired out-of-band; `enforced=false` also suppresses the VWC (advisory
-standalone mode) and prints a security warning in NOTES and at boot.
+The dedicated webhook listener's TLS is self-contained in the chart (the
+operator §7.2 pattern): the chart generates a CA (`webhook.caValidityDays`,
+default 3650) and a leaf for the Service DNS names (`webhook.certValidityDays`,
+default 825) into the `kubernetes.io/tls` Secret `webhook.certSecretName`
+(default `<fullname>-webhook-cert`), pins the CA as the VWC `caBundle`, and
+mounts the Secret into the Gate pod — `WEFTPLANE_GATE_WEBHOOK_TLS_CERT/KEY`
+start the dedicated listener (`WEFTPLANE_GATE_WEBHOOK_ADDR`, default
+`:9444`; only `POST /admission`, other paths 404). If the Secret is absent
+it is auto-created; if present it is reused on every later render via
+Helm's cluster `lookup`, so upgrades never rotate the CA. The pair is
+**not auto-renewed** (the generated leaf/CA simply expire after
+`certValidityDays`/`caValidityDays` unless rotated); `helm template`/`helm
+lint` cannot look up the cluster and generate a fresh pair, so `caBundle`
+is always non-empty. Manual rotation: delete the cert Secret and run
+`helm upgrade`. Helm regenerates the pair, updates the VWC `caBundle` in
+the same apply, and the pod-template `checksum/webhook-cert` annotation
+rolls the Gate pods onto the new cert — no manual restart step. Two
+operational notes: on a fresh install the checksum render and the resource
+render each mint a fresh pair (lookup is empty), so the first later
+`helm upgrade` performs one rolling restart to align the annotation with
+the stored Secret (subsequent upgrades are stable); and during a manual
+rotation the VWC `caBundle` switches to the new CA in the same apply while
+old pods still present the old cert, so with `failurePolicy: Fail` expect
+matched writes to be denied until the rollout completes — rotate in a
+maintenance window. The 9443
+listener and its platform-signed serving cert (`tls.secretName`) are
+unchanged; the VWC no longer reads `ca.crt` from that secret. With the
+dedicated webhook TLS active, the 9443 listener refuses cert-less
+`POST /admission` (401): cert-less admission is served only on 9444, while
+verified mTLS peers keep the 9443 path; `/healthz` and the other 9443
+routes are unaffected. When `WEFTPLANE_GATE_WEBHOOK_TLS_CERT/KEY` are not
+set, the legacy cert-less 9443 admission behaviour is preserved.
+
+Both listeners cap `POST /admission` bodies at 4 MiB
+(`http.MaxBytesReader`); an oversized body is denied fail-closed with an
+AdmissionReview `allowed: false`, `status.code: 413`, and HTTP 200 (matching
+the existing undecodable-review convention) and is never evaluated. The
+webhook HTTPS server sets `ReadHeaderTimeout` 5s, `ReadTimeout` 30s,
+`WriteTimeout` 30s, `IdleTimeout` 60s.
+
+NetworkPolicy ingress sources are split by listener: port 9444 (dedicated
+webhook, only when `webhook.enabled`) admits only `apiserverIngressCIDRs` /
+`apiserverIngressAllowAny`; port 9443 admits only namespace peers
+(`allowReleaseNamespace` plus `allowedPeerNamespaces`); ops port 8081 is
+unchanged. CIDR lists are strictly validated at render (IPv4 octets
+0–255/prefix 0–32; IPv6 hex groups with at most one `::` and prefix
+0–128; no whitespace/zone); malformed entries fail the render, and any
+`/0` catch-all is rejected unless the list's `allowAny` flag (`false` by
+default) is `true`. `allowAny` flags and `webhook.enabled` must be
+booleans. Empty lists render no rule (fail closed, never allow-all).
+Set `webhook.enabled=false` only when admission is wired out-of-band;
+`enforced=false` also suppresses the VWC (advisory standalone mode) and
+prints a security warning in NOTES and at boot.
 
 ## Operations: HA, readiness, and metrics
 
@@ -233,8 +290,7 @@ standalone mode) and prints a security warning in NOTES and at boot.
   condition stamp write: GET plus status PUT and bounded retries — it is
   stamp-write latency, not end-to-end decision-to-condition lag),
   `gate_publish_state_cache_hit_ratio`,
-  `gate_rego_eval_errors_total`, `gate_leader_election_healthy`,
-  `gate_leader_election_errors_total`, plus
+  `gate_leader_election_healthy`, `gate_leader_election_errors_total`, plus
   enforcement/verification-failure gauges. Advisory and shadow decisions
   are labeled with `decision="would-<decision>"` (for example
   `would-allow`, `would-require-approval`, `would-deny`) so they stay
@@ -243,7 +299,8 @@ standalone mode) and prints a security warning in NOTES and at boot.
   `NaN` instead of a misleading `0`, and a superseded
   `gate_policy_active_set_hash` series is removed rather than zeroed.
   Scrape `http://<fullname>.<namespace>.svc:8081/metrics`;
-  `networkPolicy.opsIngressCIDR` controls which sources reach it.
+  `networkPolicy.opsIngressCIDRs` / `opsIngressAllowAny` control which
+  sources reach it.
 - **Database schema and upgrades.** Fresh default umbrella installs create
   schema `gate` owned by `wp_gate` with `CONNECT, CREATE` on the database
   and `USAGE, CREATE` on the schema, so Gate's idempotent startup DDL

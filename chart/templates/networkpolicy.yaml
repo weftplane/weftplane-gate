@@ -1,15 +1,68 @@
-{{- /* §7.5 default-deny for the gate pod (G-2): 9443 ingress from the
-kube-apiserver (the cert-less webhook) plus the mTLS peers — the release
-namespace (Core/Gateway/Console eval, approval, policy-distribution calls)
-and any extra namespaces named in values — and ops-port ingress for the
-kubelet probes and Prometheus scrapers, admitted from opsIngressCIDR
-(default any source). Egress covers the registry/Core/Postgres backends and
-cluster DNS. CIDRs are values — pin them per cluster in production. */}}
+{{- /* §7.5 default-deny for the gate pod (G-2), fail-closed by default.
+Every CIDR source list defaults empty and every any-source opt-in defaults
+false, so an unconfigured peer renders NO rule rather than 0.0.0.0/0. A rule
+is rendered only when it has at least one source/destination — an empty
+from/to block in a NetworkPolicy rule means "allow all", so omitting the
+rule is what makes the default fail closed.
+
+Ingress sources are split by listener: admissionPort (9443) admits ONLY
+namespace peers — allowedPeerNamespaces plus the release namespace when
+allowReleaseNamespace — never CIDRs. The dedicated webhook port
+(webhook.port, default 9444, when webhook.enabled) admits ONLY apiserver
+sources (apiserverIngressCIDRs / apiserverIngressAllowAny), never namespace
+peers. Ops ingress (opsPort 8081): opsIngressCIDRs / opsIngressAllowAny.
+Egress backends: allowEgressCIDRs / egressAllowAny plus fixed ports and
+registryPodPorts/apiserverPodPorts. Cluster DNS is always allowed.
+
+Every CIDR list entry is strictly validated (weftplane-gate.validateCIDRList):
+malformed CIDRs and non-boolean allowAny flags fail the render, and a /0
+catch-all is rejected unless the list's allowAny flag is true. Empty lists
+stay valid (unconfigured = no rule = deny). */}}
+{{- if not (kindIs "bool" .Values.networkPolicy.enabled) }}
+{{- fail (printf "weftplane-gate: networkPolicy.enabled must be a boolean (true/false), got %s" (kindOf .Values.networkPolicy.enabled)) }}
+{{- end }}
 {{- if .Values.networkPolicy.enabled }}
+{{- include "weftplane-gate.validateCIDRList" (dict "root" . "listKey" "apiserverIngressCIDRs" "allowAnyKey" "apiserverIngressAllowAny") -}}
+{{- include "weftplane-gate.validateCIDRList" (dict "root" . "listKey" "opsIngressCIDRs" "allowAnyKey" "opsIngressAllowAny") -}}
+{{- include "weftplane-gate.validateCIDRList" (dict "root" . "listKey" "allowEgressCIDRs" "allowAnyKey" "egressAllowAny") -}}
+{{- $name := include "weftplane-gate.fullname" . }}
+{{- $admissionNamespaces := list }}
+{{- if .Values.networkPolicy.allowReleaseNamespace }}
+{{- $admissionNamespaces = append $admissionNamespaces .Release.Namespace }}
+{{- end }}
+{{- range .Values.networkPolicy.allowedPeerNamespaces }}
+{{- $admissionNamespaces = append $admissionNamespaces . }}
+{{- end }}
+{{- $admissionNamespaces = uniq $admissionNamespaces }}
+{{- $webhookSources := list }}
+{{- if .Values.networkPolicy.apiserverIngressAllowAny }}
+{{- $webhookSources = append $webhookSources (dict "cidr" "0.0.0.0/0") }}
+{{- end }}
+{{- range .Values.networkPolicy.apiserverIngressCIDRs }}
+{{- $webhookSources = append $webhookSources (dict "cidr" .) }}
+{{- end }}
+{{- $webhookSources = uniq $webhookSources }}
+{{- $webhookRule := and .Values.webhook.enabled (gt (len $webhookSources) 0) }}
+{{- $opsSources := list }}
+{{- if .Values.networkPolicy.opsIngressAllowAny }}
+{{- $opsSources = append $opsSources (dict "cidr" "0.0.0.0/0") }}
+{{- end }}
+{{- range .Values.networkPolicy.opsIngressCIDRs }}
+{{- $opsSources = append $opsSources (dict "cidr" .) }}
+{{- end }}
+{{- $opsSources = uniq $opsSources }}
+{{- $egressDests := list }}
+{{- if .Values.networkPolicy.egressAllowAny }}
+{{- $egressDests = append $egressDests (dict "cidr" "0.0.0.0/0") }}
+{{- end }}
+{{- range .Values.networkPolicy.allowEgressCIDRs }}
+{{- $egressDests = append $egressDests (dict "cidr" .) }}
+{{- end }}
+{{- $egressDests = uniq $egressDests }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ include "weftplane-gate.fullname" . }}
+  name: {{ $name }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "weftplane-gate.labels" . | nindent 4 }}
@@ -18,36 +71,52 @@ spec:
     matchLabels:
       {{- include "weftplane-gate.selectorLabels" . | nindent 6 }}
   policyTypes: ["Ingress", "Egress"]
+  {{- if or $admissionNamespaces $webhookRule $opsSources }}
   ingress:
+    {{- if $admissionNamespaces }}
+    {{- /* Core/Gateway/Console deploy alongside and call the 9443 mTLS
+    surfaces; peers are namespace-scoped only — CIDR grants belong to the
+    apiserver webhook port below. */}}
     - from:
-        - ipBlock:
-            cidr: {{ .Values.networkPolicy.apiserverIngressCIDR }}
-        {{- if .Values.networkPolicy.allowReleaseNamespace }}
-        {{- /* Core/Gateway/Console deploy alongside and call the mTLS
-        surfaces over 9443; disable when peers live elsewhere and name
-        them in allowedPeerNamespaces instead. */}}
+        {{- range $ns := $admissionNamespaces }}
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{ .Release.Namespace }}
-        {{- end }}
-        {{- range .Values.networkPolicy.allowedPeerNamespaces }}
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: {{ . }}
+              kubernetes.io/metadata.name: {{ $ns }}
         {{- end }}
       ports:
         - protocol: TCP
           port: {{ .Values.admissionPort }}
+    {{- end }}
+    {{- if $webhookRule }}
+    {{- /* The kube-apiserver reaches /admission on the dedicated webhook
+    listener only; namespace peers are never admitted here. */}}
     - from:
+        {{- range $webhookSources }}
         - ipBlock:
-            cidr: {{ .Values.networkPolicy.opsIngressCIDR | default "0.0.0.0/0" }}
+            cidr: {{ .cidr }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.webhook.port }}
+    {{- end }}
+    {{- if $opsSources }}
+    - from:
+        {{- range $opsSources }}
+        - ipBlock:
+            cidr: {{ .cidr }}
+        {{- end }}
       ports:
         - protocol: TCP
           port: {{ .Values.opsPort }}
+    {{- end }}
+  {{- end }}
   egress:
+    {{- if $egressDests }}
     - to:
+        {{- range $egressDests }}
         - ipBlock:
-            cidr: {{ .Values.networkPolicy.allowEgressCIDR }}
+            cidr: {{ .cidr }}
+        {{- end }}
       ports:
         - protocol: TCP
           port: 443
@@ -74,6 +143,7 @@ spec:
         - protocol: TCP
           port: {{ . }}
         {{- end }}
+    {{- end }}
     - to:
         - namespaceSelector:
             matchLabels:

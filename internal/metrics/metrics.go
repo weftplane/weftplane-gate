@@ -365,7 +365,6 @@ type Gate struct {
 	reg *Registry
 
 	compileErrors *Counter
-	regoErrors    *Counter
 	activeSetMu   sync.Mutex
 	activeHash    string
 	activeGauge   *Gauge
@@ -377,7 +376,6 @@ func NewGate() *Gate {
 	reg := NewRegistry()
 	g := &Gate{reg: reg}
 	g.compileErrors = reg.Counter("gate_policy_compile_errors_total", "Total policy compile failures.", nil)
-	g.regoErrors = reg.Counter("gate_rego_eval_errors_total", "Total Rego evaluation errors (Rego bundles are deferred in this release; always 0).", nil)
 	g.enforcedGauge = reg.Gauge("gate_enforced", "1 when admission enforcement is enabled, 0 when gate.enforced=false.", nil)
 	g.enforcedGauge.Set(1)
 	return g

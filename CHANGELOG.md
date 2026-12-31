@@ -3,6 +3,99 @@
 Policy enforcement: admission webhook, cosign verification, approval
 workflow, and runtime-policy distribution.
 
+## v1.0.8 (2026-12-31)
+
+Release train: self-managed webhook TLS serving certificate (chart-generated CA/leaf, port 9444, cert Secret, VWC caBundle, timeouts, 4 MiB request-body cap), fail-closed NetworkPolicy defaults and renames (apiserverIngressCIDRs/opsIngressCIDRs/allowEgressCIDRs, explicit allowAny opt-ins, strict CIDR validation, boolean type-checks, null-safe networkPolicy.enabled), ReadTimeout hardening, optional image.digest, docs updates, and migration to the shared component-release.yml workflow. Removed the gate_rego_eval_errors_total metric.
+
+### Changed
+
+- **In-chart webhook TLS cert (no umbrella hook).** The chart now
+  generates the admission webhook's CA + leaf itself in the operator §7.2
+  pattern (new values `webhook.port` default 9444, `webhook.certSecretName`
+  default `<fullname>-webhook-cert`, `webhook.caValidityDays` 3650,
+  `webhook.certValidityDays` 825): a `kubernetes.io/tls` Secret with SANs
+  for the Service DNS names is reused via lookup on upgrades (never rotated;
+  regenerated only if deleted), the Service exposes the webhook port, the
+  Deployment mounts the Secret and sets `WEFTPLANE_GATE_WEBHOOK_ADDR`,
+  `WEFTPLANE_GATE_WEBHOOK_TLS_CERT`, and `WEFTPLANE_GATE_WEBHOOK_TLS_KEY`,
+  and the VWC pins the generated CA as a non-empty `caBundle` with
+  `clientConfig.port = webhook.port`. The VWC no longer requires
+  `tls.secretName` or reads `ca.crt` from it. Gate adds a dedicated webhook
+  HTTPS listener (default `:9444`, only `POST /admission`, 404 otherwise,
+  graceful shutdown) started only when the webhook cert/key envs are set;
+  the 9443 listener and its platform-signed serving cert are unchanged. The
+  webhook cert is auto-created if the Secret is absent and reused via lookup
+  when present; it is not auto-renewed (`certValidityDays` 825 /
+  `caValidityDays` 3650) — manual rotation is deleting the Secret plus
+  `helm upgrade`, which regenerates the pair, updates the VWC `caBundle` in
+  the same apply, and rolls the pods via the new pod-template
+  `checksum/webhook-cert` annotation; on a fresh install the checksum render
+  and the resource render mint separate random pairs (lookup is empty), so
+  the first later upgrade rolls the pods once, and manual rotation has a
+  short fail-closed deny window under `failurePolicy: Fail` until the
+  rollout completes. Rolling an existing 9443-only release
+  onto the 9444 listener has a short fail-closed window under
+  `failurePolicy: Fail` while old pods do not yet listen on 9444; plan and
+  verify the cutover. With the dedicated webhook TLS active, cert-less
+  `POST /admission` on 9443 is refused (401); verified mTLS peers keep the
+  9443 path and legacy mode (webhook TLS env unset) keeps the cert-less 9443
+  behaviour. The webhook HTTPS server sets `ReadTimeout` 30s,
+  `WriteTimeout` 30s, and `IdleTimeout` 60s alongside `ReadHeaderTimeout`
+  5s; both listeners cap `POST /admission` bodies at 4 MiB
+  (`http.MaxBytesReader`), denying oversized reviews fail-closed with an
+  AdmissionReview `allowed: false`, `status.code: 413`, HTTP 200.
+- **Fail-closed NetworkPolicy defaults.** `networkPolicy.apiserverIngressCIDR`,
+  `opsIngressCIDR`, and `allowEgressCIDR` (default `0.0.0.0/0`) are replaced
+  by explicit lists defaulting to `[]` — `apiserverIngressCIDRs`,
+  `opsIngressCIDRs`, `allowEgressCIDRs` — plus opt-in booleans
+  `apiserverIngressAllowAny`, `opsIngressAllowAny`, and `egressAllowAny`
+  (default `false`; render `0.0.0.0/0` only when true). `apiserverPodPorts`
+  now defaults to `[]`. An empty/false peer renders no rule (an empty
+  `from`/`to` block would allow all; the rule is omitted instead), so
+  unconfigured installs deny that peer; cluster DNS remains allowed.
+  Ingress sources are split by listener: `apiserverIngressCIDRs` /
+  `apiserverIngressAllowAny` admit only the dedicated webhook port (9444,
+  when `webhook.enabled`), namespace peers (`allowReleaseNamespace` +
+  `allowedPeerNamespaces`) admit only 9443, and ops/egress are unchanged.
+  CIDR lists are strictly validated at render (IPv4 octets 0–255 / prefix
+  0–32, IPv6 hex groups with at most one `::` and prefix 0–128, no
+  whitespace/zone); malformed entries fail the render, any `/0` catch-all
+  requires the matching `allowAny: true`, `allowAny` flags and
+  `webhook.enabled` must be booleans, and empty lists still render no rule.
+- **NetworkPolicy null guard and read timeouts.** `networkPolicy.enabled`
+  must be a real boolean: a null or non-boolean value fails the render
+  instead of silently dropping the NetworkPolicy. The ops (`:8081`) and
+  admission (`:9443`) HTTP servers now set `ReadTimeout` 30s alongside the
+  existing `ReadHeaderTimeout`.
+- **Chart image digest support.** New optional `image.digest`
+  (`sha256:<64 lowercase hex>`): when set the image renders as
+  `repository@digest` (tag ignored) and malformed values fail the render.
+- **Docs:** README, chart README, design-gate §5.1/§7.2/§9, and NOTES
+  updated for the dedicated webhook listener/cert lifecycle (auto-create,
+  reuse, no auto-renewal, manual delete+upgrade rotation and checksum
+  rollout, 9443→9444 upgrade window), the split NetworkPolicy sources and
+  strict CIDR/catch-all opt-in validation, the 4 MiB admission body cap,
+  cert-less 9443 `/admission` refusal when webhook TLS is active, server
+  timeouts, the fail-closed NetworkPolicy keys, `image.digest`, and the
+  removed Rego metric; design-gate §5.1 notes `sideEffects: NoneOnDryRun`
+  was introduced in v1.0.4.
+- **Release workflow:** `.github/workflows/release.yml` is now a thin caller of
+  the shared `component-release.yml` reusable workflow in `weftplane/weftplane`
+  (pinned to `release-actions-v1`). Each release first waits for a successful
+  `ci.yml` push run on `main` for the tagged commit, then guards the tag
+  against the chart version, keyless cosign-sign the image with SPDX JSON
+  SBOM and SLSA-lite provenance attestations (verified in-workflow), keyless
+  cosign-sign the OCI chart, and create a GitHub release with the chart package
+  attached. The
+  README now describes this model (replacing the CycloneDX-only claim).
+  Previously published artifacts are not retroactively signed.
+
+### Removed
+
+- **`gate_rego_eval_errors_total` metric.** Removed from
+  `internal/metrics` and tests/docs (Rego bundles remain deferred; the
+  counter was always 0).
+
 ## v1.0.7 (2026-12-30)
 
 ### Added
